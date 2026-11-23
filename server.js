@@ -12,8 +12,9 @@ const {
 const { readDisplaySettings, writeDisplaySettings } = require("./lib/display-settings.js");
 const { checkForUpdate } = require("./lib/update-check.js");
 const Billing = require("./web/billing.js");
-const { useSystemCertificates, networkErrorMessage } = require("./lib/network.js");
+const { useSystemCertificates, networkErrorMessage, fetchWithWindowsProxy } = require("./lib/network.js");
 const { summarizeRefreshResults } = require("./lib/refresh-results.js");
+const { codexAccountScope } = require("./lib/codex-account-scope.js");
 useSystemCertificates();
 
 const ROOT = __dirname;
@@ -231,7 +232,7 @@ async function fetchCodexResetCredits() {
   let accessToken;
   try {
     accessToken = readCodexAccessToken();
-    const response = await fetch("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", {
+    const response = await fetchWithWindowsProxy("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", {
       signal: AbortSignal.timeout(15000),
       headers: {
         authorization: `Bearer ${accessToken}`,
@@ -391,11 +392,15 @@ function quotaSnapshots(source) {
     .filter(Boolean)
     .sort((a, b) => new Date(a.fetchedAt || a.file.modifiedAt) - new Date(b.fetchedAt || b.file.modifiedAt));
   const observationFiles = listJsonFiles(observationLogDir);
+  const currentCodexScope = source === "codex" ? codexAccountScope() : null;
   const observationMap = new Map();
   observationFiles
     .flatMap((file) => {
       try {
         const payload = JSON.parse(fs.readFileSync(file.path, "utf8").replace(/^\uFEFF/, ""));
+        if (source === "codex" && (file.name === "local-call-observations.json"
+          || payload?.observations?.some((point) => point.provenance === "codex-local-calls"))
+          && (!currentCodexScope || payload.accountScope !== currentCodexScope)) return [];
         return Array.isArray(payload?.observations) ? payload.observations : [];
       } catch (_) {
         return [];

@@ -1429,21 +1429,47 @@ button.heatmap-cell:hover, button.heatmap-cell:focus-visible { outline: 2px soli
 }
 
 .billing-table {
-  min-width: 1180px;
+  min-width: 585px;
+  font-variant-numeric: tabular-nums;
 }
 
-.billing-table tr.is-used td {
-  background: rgba(193, 93, 62, 0.07);
+.billing-table thead th:nth-child(2),
+.billing-table tbody th {
+  text-align: left;
 }
 
-.billing-table tr.is-route-rule td {
-  background: rgba(45, 101, 110, 0.055);
+.billing-table tbody th {
+  position: static;
+  color: var(--ink);
+  background: transparent;
+  font-size: inherit;
+  font-weight: 600;
 }
 
-.billing-table code {
-  white-space: normal;
-  overflow-wrap: anywhere;
-  font-size: 12px;
+.billing-table td:last-child,
+.billing-table thead th:last-child {
+  text-align: right;
+}
+
+.billing-table tr.vendor-start > * {
+  border-top: 2px solid var(--line);
+}
+
+.billing-table tbody tr.is-used {
+  background: rgba(193, 93, 62, 0.055);
+}
+
+.billing-table a {
+  color: inherit;
+  text-decoration-color: var(--line);
+  text-underline-offset: 3px;
+}
+
+.billing-table small {
+  display: block;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
 }
 
 .billing-scroll {

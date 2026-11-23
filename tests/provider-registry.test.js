@@ -232,7 +232,79 @@ test("DeepSeek Harness concatenated Zstandard frames decode without exposing mes
   assert.equal(JSON.stringify(decoded).includes("must-not-survive"), false);
 });
 
-test("DeepSeek Harness final usage replaces stream usage and excludes other routes", async () => {
+test("DSH Desktop and legacy homes merge distinct sessions and deduplicate migrated copies", async () => {
+  const { readDeepSeekHarnessUsage } = await import("../scripts/sync-account-quotas.mjs");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-desktop-usage-"));
+  const modern = path.join(root, "modern"), legacy = path.join(root, "legacy");
+  function writeSession(home, id, input, modified, filename = "session.jsonl.zstd", provider = "deepseek-official") {
+    const directory = path.join(home, "project", id);
+    fs.mkdirSync(directory, { recursive: true });
+    const file = path.join(directory, filename);
+    const time = Date.parse("2026-10-01T02:00:00Z");
+    const events = [
+      { type: "session", createdAt: time },
+      { type: "request/context", data: { provider, model: "deepseek-v4-pro" } },
+      { type: "assistant/chunk", time, data: { turn: 1, step: 1, chunk: {
+        type: "usage", usage: { inputTokens: input, outputTokens: 5 },
+      } } },
+    ];
+    fs.writeFileSync(file, zstdCompressSync(events.map(JSON.stringify).join("\n") + "\n"));
+    fs.utimesSync(file, modified, modified);
+  }
+  try {
+    writeSession(legacy, "session-shared", 10, 1000);
+    writeSession(modern, "session-shared", 20, 2000);
+    writeSession(legacy, "session-legacy-only", 30, 1000);
+    const result = readDeepSeekHarnessUsage({ usage: { sessionRoots: [modern, legacy, path.join(root, "absent")] } });
+    assert.equal(result.recordCount, 2);
+    assert.equal(result.totals.totalTokens, 60);
+    assert.equal(result.sourceRootCount, 2);
+    assert.equal(result.duplicateSessionFiles, 1);
+    assert.equal(JSON.stringify(result).includes(root), false);
+    const explicit = readDeepSeekHarnessUsage({ usage: { sessionRoot: modern, sessionRoots: [legacy] } });
+    assert.equal(explicit.recordCount, 1);
+    assert.equal(explicit.totals.totalTokens, 25);
+    // A copied older log can have a newer mtime; the format version wins.
+    writeSession(modern, "session-shared", 40, 500, "session.v3.jsonl.zstd");
+    writeSession(modern, "session-shared", 50, 400, "session.v4.jsonl.zstd", "deepseek-account");
+    const versioned = readDeepSeekHarnessUsage({ usage: { sessionRoot: modern } });
+    assert.equal(versioned.recordCount, 1);
+    assert.equal(versioned.totals.totalTokens, 55);
+    assert.equal(versioned.duplicateSessionFiles, 2);
+    assert.equal(versioned.daily[0].modelBreakdowns[0].billingProvider, "deepseek");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("DSH custom routes preserve unknown-model tokens and convert mixed currencies", async () => {
+  const { aggregateDeepSeekHarnessEvents } = await import("../scripts/sync-account-quotas.mjs");
+  const Billing = require("../web/billing.js");
+  const sessions = [
+    ["my-ark", "glm-5-3-flash-260828"],
+    ["openai", "gpt-6-sol"],
+    ["my-ark", "deepseek-v4-1-flash-261231"],
+    ["nankai-api", "unidentified-model"],
+  ].map(([provider, model]) => [
+    { type: "request/context", route: { provider, model } },
+    { type: "assistant/message", time: Date.parse("2026-10-01T02:00:00Z"), key: "1:1",
+      usage: { inputTokens: 1e6, totalTokens: 1e6 } },
+  ]);
+  const snapshot = aggregateDeepSeekHarnessEvents(sessions, "2026-10-01T02:00:00Z", {
+    billingProviders: { "my-ark": "volcengine" },
+  });
+  assert.equal(snapshot.recordCount, 4);
+  assert.equal(snapshot.totals.totalTokens, 4e6);
+  assert.equal(snapshot.costCurrency, "USD");
+  assert.ok(Math.abs(snapshot.totals.totalCost - (2 + Billing.toUsd(0.8, "CNY"))) < 1e-5);
+  const unknown = snapshot.daily[0].modelBreakdowns.find(model => model.modelName.endsWith("261231"));
+  assert.equal(unknown.billingProvider, "volcengine");
+  assert.equal(unknown.totalCost, 0);
+  assert.equal(Billing.matchRate(unknown.modelName, unknown.billingProvider), null);
+  const nankai = snapshot.daily[0].modelBreakdowns.find((entry) => entry.modelName === "nankai-api/unidentified-model");
+  assert.equal(nankai.totalTokens, 1e6);
+  assert.equal(nankai.totalCost, 0);
+});
+
+test("DeepSeek Harness keeps all local routes and replaces stream usage with final usage", async () => {
   const { aggregateDeepSeekHarnessEvents } = await import("../scripts/sync-account-quotas.mjs");
   const morning = new Date(2026, 7, 13, 9, 0).getTime();
   const snapshot = aggregateDeepSeekHarnessEvents([[
@@ -282,14 +354,19 @@ test("DeepSeek Harness final usage replaces stream usage and excludes other rout
         totalCost: 0,
       },
     },
+  ], [
+    { type: "assistant/message", key: "1:1", time: morning,
+      usage: { inputTokens: 5, totalTokens: 5 } },
   ]], "2026-08-13T01:00:00.000Z");
 
   assert.equal(snapshot.provider, "deepseek-harness-session-zstd");
-  assert.equal(snapshot.recordCount, 1);
+  assert.equal(snapshot.recordCount, 3);
   assert.equal(snapshot.daily.length, 1);
-  assert.equal(snapshot.daily[0].totalTokens, 39);
+  assert.equal(snapshot.daily[0].totalTokens, 2042);
+  assert.equal(snapshot.daily[0].meteredRequests, 3);
   assert.equal(snapshot.daily[0].reasoningOutputTokens, 3);
-  assert.equal(snapshot.daily[0].modelBreakdowns[0].modelName, "deepseek-official/deepseek-v4-pro");
+  assert.equal(snapshot.daily[0].modelBreakdowns.find((entry) => entry.modelName === "deepseek-official/deepseek-v4-pro").totalTokens, 39);
+  assert.ok(snapshot.daily[0].modelBreakdowns.some((entry) => entry.modelName === "unknown-route"));
 });
 
 test("DeepSeek Harness prices peak and off-peak from request timestamps", async () => {

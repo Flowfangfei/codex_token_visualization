@@ -9,6 +9,13 @@ const DEEPSEEK_HARNESS_HOME = process.env.DEEPSEEK_HARNESS_HOME
   || path.join(DEEPSEEK_HARNESS_ROOT, ".dsh-home");
 const DEEPSEEK_HARNESS_SESSION_ROOT = process.env.DEEPSEEK_HARNESS_SESSION_ROOT
   || path.join(DEEPSEEK_HARNESS_HOME, "sessions");
+const DEEPSEEK_HARNESS_SESSION_ROOTS = process.env.DEEPSEEK_HARNESS_SESSION_ROOT
+  || process.env.DEEPSEEK_HARNESS_HOME || process.env.DEEPSEEK_HARNESS_ROOT
+  ? [DEEPSEEK_HARNESS_SESSION_ROOT]
+  : [...new Set([
+    path.join(process.env.DSH_HOME || path.join(os.homedir(), ".dsh"), "sessions"),
+    DEEPSEEK_HARNESS_SESSION_ROOT,
+  ])];
 const GROK_HOME = process.env.GROK_HOME || path.join(os.homedir(), ".grok");
 const GROK_SESSION_ROOT = process.env.GROK_SESSION_ROOT || path.join(GROK_HOME, "sessions");
 const GROK_CLI_PATH = process.env.GROK_CLI_PATH
@@ -185,20 +192,16 @@ const PROVIDERS = Object.freeze([
     tone: "deepseek",
     color: "#4c64b8",
     planLabel: null,
-    subtitle: "DeepSeek Harness 本地会话计量",
+    subtitle: "DSH 桌面版与 CLI 本地会话计量",
     trendTitle: "DeepSeek Harness 最近使用量",
     breakdownTitle: "DeepSeek Harness Token 构成",
     forecast: false,
-    detectPaths: [DEEPSEEK_HARNESS_SESSION_ROOT],
+    detectPaths: DEEPSEEK_HARNESS_SESSION_ROOTS,
     usage: {
       adapter: "deepseek-harness-zstd",
       filePrefix: "deepseek-harness-usage",
       logRoot: usageDirectory("deepseek-harness", "DEEPSEEK_HARNESS_USAGE_LOG_DIR"),
-      sessionRoot: DEEPSEEK_HARNESS_SESSION_ROOT,
-      providerIds: String(process.env.DEEPSEEK_HARNESS_PROVIDER_IDS || "deepseek,deepseek-official")
-        .split(",")
-        .map((value) => value.trim())
-        .filter(Boolean),
+      sessionRoots: DEEPSEEK_HARNESS_SESSION_ROOTS,
     },
     quota: null,
     sourceDescription: "DeepSeek Harness local Zstandard session usage events",

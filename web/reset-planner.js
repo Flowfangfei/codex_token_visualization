@@ -159,22 +159,24 @@
     const now = finite(input.now) ?? Date.now();
     const policy = input.policy || {};
     const stock = inventory(input.credits, policy, now);
-    const base = { now, ...stock, status: "unavailable", scenarios: [] };
+    const remaining = finite(input.remainingPercent);
+    const resetAt = Date.parse(input.resetAt);
+    const period = finite(input.windowDurationMins) * 60000;
+    const fetchedAt = Date.parse(input.fetchedAt);
+    const validWindow = remaining !== null && remaining >= 0 && remaining <= 100
+      && Number.isFinite(resetAt) && resetAt > now && period >= 7 * DAY && period <= 32 * DAY;
+    const fresh = Number.isFinite(fetchedAt) && now - fetchedAt <= 6 * HOUR && fetchedAt <= now + HOUR;
+    const accountWindow = validWindow ? {
+      remaining, resetAt, fetchedAt, fresh, days: period / DAY,
+      budgetPerDay: fresh ? remaining * DAY / (resetAt - now) : null,
+    } : null;
+    const base = { now, ...stock, accountWindow, status: "unavailable", scenarios: [] };
     if (!input.credits?.ok) return { ...base, reason: "credits-unavailable" };
     if (stock.countMismatch) return { ...base, reason: "credit-count-mismatch" };
     if (!stock.availableCount) return { ...base, status: "empty", reason: "no-credits" };
     if (!stock.credits.length) return { ...base, reason: "no-dated-credits" };
-    const remaining = finite(input.remainingPercent);
-    const resetAt = Date.parse(input.resetAt);
-    const period = finite(input.windowDurationMins) * 60000;
-    if (remaining === null || remaining < 0 || remaining > 100 || !Number.isFinite(resetAt)
-      || resetAt <= now || period < 7 * DAY || period > 32 * DAY) {
-      return { ...base, reason: "quota-unavailable" };
-    }
-    const fetchedAt = Date.parse(input.fetchedAt);
-    if (!Number.isFinite(fetchedAt) || now - fetchedAt > 6 * HOUR || fetchedAt > now + HOUR) {
-      return { ...base, reason: "stale-quota" };
-    }
+    if (!validWindow) return { ...base, reason: "quota-unavailable" };
+    if (!fresh) return { ...base, reason: "stale-quota" };
     if (input.usageFetchedAt !== undefined) {
       const usageFetchedAt = Date.parse(input.usageFetchedAt);
       if (!Number.isFinite(usageFetchedAt) || now - usageFetchedAt > 6 * HOUR

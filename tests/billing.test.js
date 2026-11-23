@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const Billing = require("../web/billing.js");
 
-test("maps observed and current model routes to the 2026-09-10 catalog", () => {
+test("maps exact model identities to manufacturer API cards", () => {
   const expected = {
     "gpt-6-astra": "gpt-6-astra",
     "gpt-5.5": "gpt-5.5",
@@ -10,18 +10,14 @@ test("maps observed and current model routes to the 2026-09-10 catalog", () => {
     "gpt-5.6-terra": "gpt-5.6-terra",
     "kimi-code/k3": "kimi-k3",
     "k3-agent": "kimi-k3",
-    "kimi-code/kimi-for-coding": "kimi-k2.7-code",
     "deepseek-official/deepseek-v4-flash": "deepseek-flash",
     "deepseek-official/deepseek-flash": "deepseek-flash",
     "grok-4.6-build": "grok-4.6",
     "Codex · gpt-5.6-sol": "gpt-5.6-sol",
     "claude-fable-5": "claude-fable-5",
     "claude-fable-5-1": "claude-fable-5.1",
-    "claude-opus-4-8": "claude-opus-5",
+    "claude-opus-4-8": "claude-opus-4.8",
     "claude-sonnet-5": "claude-sonnet-5",
-    "composer-2.5": "composer-2.5",
-    "composer-2.5-fast": "composer-2.5-fast",
-    "cursor-grok-4.5-high-fast": "cursor-grok-4.5-fast",
     "gemini-3.8-flash": "gemini-3.8-flash",
     "muse-spark-1.3": "muse-spark-1.3",
   };
@@ -62,7 +58,7 @@ test("uses the August 21 GPT-5.6 Sol promotional API price", () => {
   assert.equal(cost.usd, 4 + 0.4 + 5 + 20);
 });
 
-test("prices Kimi's current K3 and K2.7 Code routes in CNY", () => {
+test("prices explicit Kimi API models in CNY", () => {
   const k3 = Billing.estimateUsageCost({
     modelName: "kimi-code/k3-256k",
     inputTokens: 1_000_000,
@@ -70,7 +66,7 @@ test("prices Kimi's current K3 and K2.7 Code routes in CNY", () => {
     outputTokens: 1_000_000,
   });
   const coding = Billing.estimateUsageCost({
-    modelName: "kimi-for-coding-highspeed",
+    modelName: "kimi-k2.7-code",
     inputTokens: 1_000_000,
     cacheReadTokens: 1_000_000,
     outputTokens: 1_000_000,
@@ -113,19 +109,22 @@ test("sums a mixed day from model breakdowns and ignores source costUSD", () => 
   assert.equal(estimated.unmatchedTokens, 0);
 });
 
-test("falls back to recorded cost only when no model can be priced", () => {
+test("unknown models keep tokens without substituting actual source charges", () => {
   const day = {
     totalCost: 3.5,
     modelBreakdowns: [{ modelName: "mystery-model", inputTokens: 100, outputTokens: 20, totalTokens: 120 }],
   };
   const estimated = Billing.estimateDayCost(day);
   assert.equal(estimated.matched, false);
-  assert.equal(estimated.usd, 3.5);
+  assert.equal(estimated.usd, 0);
+  assert.equal(estimated.unmatchedTokens, 120);
+  assert.equal(Billing.estimateDayCost({ totalTokens: 120, totalCost: 3.5 }).usd, 0);
+  assert.equal(Billing.collectModelCosts([{ totalTokens: 120, totalCost: 3.5 }])[0].usd, 0);
 });
 
 test("exposes a dated catalog for the billing API", () => {
   const catalog = Billing.catalog();
-  assert.equal(catalog.asOf, "2026-09-23");
+  assert.equal(catalog.asOf, "2026-11-23");
   assert.equal(catalog.currency, "USD");
   assert.ok(catalog.rates.some((entry) => entry.id === "gpt-6-astra" && entry.input === 10 && entry.output === 50));
   assert.ok(catalog.rates.some((entry) => entry.id === "gpt-5.6-sol" && entry.input === 4 && entry.output === 20));
@@ -169,7 +168,7 @@ test("keeps DeepSeek V4 Pro on the separately published Pro price", () => {
   assert.equal(after.amount, 4.5);
 });
 
-test("keeps a timed DeepSeek day in CNY instead of restating it at off-peak USD", () => {
+test("revalues legacy timed DeepSeek tokens without trusting stored charges", () => {
   const estimated = Billing.estimateDayCost({
     timedBilling: true,
     costCurrency: "CNY",
@@ -182,9 +181,10 @@ test("keeps a timed DeepSeek day in CNY instead of restating it at off-peak USD"
       totalTokens: 2,
     }],
   });
-  assert.equal(estimated.timed, true);
+  assert.equal(estimated.timed, false);
   assert.equal(estimated.currency, "CNY");
-  assert.equal(estimated.amount, 23.79);
+  assert.equal(estimated.amount, 0.000005);
+  assert.ok(estimated.assumptions.includes("off_peak_without_request_time"));
 });
 
 test("annotates a usage snapshot with estimatedCostUSD and leaves stored fields intact", () => {
@@ -206,6 +206,6 @@ test("annotates a usage snapshot with estimatedCostUSD and leaves stored fields 
   assert.equal(snapshot.daily[0].totalCost, 0);
   assert.equal(snapshot.daily[0].estimatedCostUSD, 2);
   assert.equal(snapshot.totals.estimatedCostUSD, 2);
-  assert.equal(snapshot.billing.asOf, "2026-09-23");
+  assert.equal(snapshot.billing.asOf, "2026-11-23");
   assert.equal(snapshot.billing.models[0].rate, "grok-4.6");
 });

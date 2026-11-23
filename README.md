@@ -10,7 +10,7 @@
 
 ### 总览
 
-所有已注册智能体的累计用量、按 2026-09-23 API 单价估算的近 30 日费用、模型分布、每日 Token 热力图、趋势、重置额度与每日明细集中在一页。
+所有已注册智能体的累计用量、按模型厂商官方 API 参考价估算的近 30 日费用、模型分布、每日 Token 热力图、趋势、重置额度与每日明细集中在一页。
 
 ![AI Token Ledger 总览](docs/assets/overview.png)
 
@@ -108,7 +108,7 @@ Grok Build 页面读取官方 CLI 会话中的 `turn_completed.usage`，自动�
 | 日内重置识别 | 上午用完额度、午间重置、下午继续使用时，重置前后的 Token 会自动分段，避免污染拟合。 |
 | 重置 credits | Codex 与 Grok Build 页可显示 banked reset 的可用次数与本地时区有效期；不会在仪表盘内消耗。 |
 | 重置规划 | 对比等待自然恢复与使用 reset 的可支持 Token，展示逐张时间表、丢弃余额、三种消耗情景，以及有更多待办时的参考工作量。 |
-| 新版本提示 | 页面打开时静默检查 GitHub；只有远端 `main` 严格领先本地提交时才显示可关闭提示。 |
+| 新版本提示 | 打开页面时检查当前分支跟踪的 GitHub 分支，有尚未合入的更新时显示可关闭的提示。 |
 | 定时导出 | Windows 计划任务默认每天中午 12:00 运行。 |
 
 ## 快速开始
@@ -149,25 +149,19 @@ Test-Path "$HOME\.local\share\opencode\opencode.db"
 
 若数据库位于自定义目录，可在启动仪表盘前设置 `OPENCODE_DB_PATH`。OpenCode 可以连接多个模型 Provider，因此本项目只汇总本地 token 与费用，不虚构一个跨 Provider 的统一订阅额度窗口。
 
-DeepSeek Harness 默认读取当前机器上的：
+DSH 桌面版和新版 CLI 共用 `~/.dsh/sessions`。仪表盘默认读取该目录，并兼容旧安装的 `D:\deepseek-harness\.dsh-home\sessions`；支持 `session.jsonl.zstd` 及 v2/v3/v4 版本日志。同一会话优先读取较高版本的日志，同版本副本采用修改时间较新的文件，避免重复累计：
 
 ```powershell
-Test-Path "D:\deepseek-harness\.dsh-home\sessions"
+Test-Path "$HOME\.dsh\sessions"
 ```
 
-自定义安装可在启动仪表盘或执行导出前设置路径。`DEEPSEEK_HARNESS_SESSION_ROOT` 优先级最高；也可设置 Harness 项目根目录或 home：
+自定义安装可在启动仪表盘或执行导出前设置路径。`DSH_HOME` 指定新版共享 home；`DEEPSEEK_HARNESS_SESSION_ROOT`、`DEEPSEEK_HARNESS_HOME` 或 `DEEPSEEK_HARNESS_ROOT` 会限定采集目录，其中会话目录优先级最高：
 
 ```powershell
-$env:DEEPSEEK_HARNESS_ROOT = "D:\deepseek-harness"
-$env:DEEPSEEK_HARNESS_HOME = "D:\deepseek-harness\.dsh-home"
-$env:DEEPSEEK_HARNESS_SESSION_ROOT = "D:\deepseek-harness\.dsh-home\sessions"
+$env:DEEPSEEK_HARNESS_SESSION_ROOT = "$HOME\.dsh\sessions"
 ```
 
-默认只统计路由标识为 `deepseek` 或 `deepseek-official` 的调用，避免把 Harness 中转到其他厂商的模型误记为 DeepSeek。确有自定义 DeepSeek 路由时，可用逗号分隔覆盖：
-
-```powershell
-$env:DEEPSEEK_HARNESS_PROVIDER_IDS = "deepseek,deepseek-official,my-deepseek-gateway"
-```
+采集器统计上述本机会话目录中的所有渠道。旧版的 `DEEPSEEK_HARNESS_PROVIDER_IDS` 和本地配置中的 `providerIds` 已停用。
 
 Grok 默认从当前用户目录读取 CLI 和会话记录：
 
@@ -285,7 +279,7 @@ flowchart LR
 | `Cursor` | Cursor usage events 汇总的独立 token 使用明细。 |
 | `Kimi` | Kimi `usage.record` 的本地 token 明细、会员月额度构成和周额度。 |
 | `OpenCode` | OpenCode assistant 消息的本地 token、费用和 `provider/model` 分布；不生成不存在的统一额度预测。 |
-| `DeepSeek Harness` | Harness 会话中实际路由到 DeepSeek 的逐日 token、缓存、输出、推理与模型分布；不读取正文，也不虚构账户额度。 |
+| `DeepSeek Harness` | 本机会话日志中所有渠道的逐日调用数、Token、缓存、输出、推理与模型分布。 |
 | `Grok` | 当前用户在本机运行 Grok CLI 产生的逐日 token 和模型分布；账号总用量不进入本地账本。 |
 | `Grok Build` | Grok Build 完成 turn 的逐日 token、缓存、输出、推理、费用与模型分布，以及共享周额度和 banked reset 到期时间。 |
 | `齿轮` | 选择显示在导航、总览和预测中的 Provider；至少保留一个，设置保存在本地。 |
@@ -293,7 +287,7 @@ flowchart LR
 
 页面首次打开时读取已有 JSON。右上角的刷新按钮用于重新导出并载入最新数据。
 
-页面通过本地 `/api/update-status` 调用 [GitHub Compare API](https://docs.github.com/en/rest/commits/commits#compare-two-commits)。远端 `main` 严格领先本地提交时显示更新提示，查询结果缓存 5 分钟。网络、API 或 Git 状态不可用时不显示提示。关闭提示后，程序会记录对应的远端提交，后续版本更新时再显示。
+页面通过本地 `/api/update-status` 查询 GitHub。对于已配置跟踪分支的工作树，仪表盘从本地已合入的共同提交检查远端更新，因此保留本地尚未发布的改动也能收到提示。可通过 `UPDATE_CHECK_BRANCH` 指定目标分支。结果缓存 5 分钟；关闭横幅后，出现新的远端提交才会再次提示。检查只读取版本信息，合并和重启由维护者执行。[GitHub Compare API](https://docs.github.com/en/rest/commits/commits#compare-two-commits)
 
 ## 数据源与账户同步
 
@@ -312,7 +306,7 @@ flowchart LR
 
 首页刷新按钮会触发全数据源采集与已启用的账户同步，再重新读取账本、更新图表。采集以原工具已写入的记录或接口已返回的数据为准；尚未保存的调用用量要等下一次采集。初次接入会读取可访问的历史记录，范围受日志保留情况及接口查询期限限制。
 
-刷新时按日期合并新旧账本：新结果覆盖同一天的旧值，未出现在新结果中的历史日期继续保留。因此，删除部分原始记录后重新采集，同一天的统计可能减少。费用按模型路由和价表单独估算；已有的分时计费金额会保留。
+刷新时按日期合并新旧账本：新结果覆盖同一天的旧值，未出现在新结果中的历史日期继续保留。因此，删除部分原始记录后重新采集，同一天的统计可能减少。费用根据已记录的模型与 Token 分项单独估算。
 
 本分支同时保留 Grok 本地统计与上游 Grok Build 接入。只查看本机 Grok 用量时，可保留 `Grok`，关闭 `Grok Build` 的账户同步并隐藏其页面；页面隐藏和账户同步是独立设置。项目支持的来源与接口列在上表，实际可用情况取决于本机日志、登录状态和同步配置。
 
@@ -344,6 +338,18 @@ Kimi token 明细来自 CLI 和官方桌面应用的本地会话。统计以 tur
 
 ### DeepSeek Harness
 
+DSH 桌面版与 CLI 的用量统一显示在此来源。桌面版的 Electron 缓存目录不参与统计；采集器读取共享 Harness home 中的会话日志，首次导出会包含目录里已有的历史调用。自定义目录配置见上文。
+
+桌面版 v3/v4 会话日志与旧格式共同支持。自定义服务商可在本地 `usage-logs/deepseek-harness-config.json` 配置价格匹配：
+
+```json
+{
+  "billingProviders": { "my-ark": "volcengine" }
+}
+```
+
+估价匹配使用完整模型路由。未核实单价的模型和缺少路由的调用仍保留有记录的 Token。其他设备的在线账号消耗只有在会话日志被同步或复制到扫描目录时才可能进入这份账本。
+
 采集器按 Harness 自己的持久化协议扫描由多个独立 Zstandard frame 拼接而成的会话文件。每个 `(session, turn, step)` 只保留最后一份 usage：正常完成时以 `assistant/message.usage` 为准；请求中断但已经产生 usage chunk 时保留该早期样本。总 token 按普通输入、输出、缓存读取和缓存写入相加，`reasoningTokens` 是输出的子项，只单独展示而不重复累加。
 
 解析结果只含日期、Provider、模型和 token 数字。会话 ID、工作目录、请求头正文、用户消息、助手文本和工具内容均在解析时丢弃，不会写入 `usage-logs`。活动文件末尾若存在未完成 frame，会保留此前完整 frame 并跳过残缺尾部；单个损坏文件不会阻止其他会话统计，但所有文件均不可解码时导出会失败并保留旧账本。
@@ -372,19 +378,9 @@ banked reset 通过 Grok Web 自身的 `ConsumerUiSvc/GetRemainingResets` 只读
 
 ### 订阅额度与 API 价格
 
-订阅额度的扣减受到模型、缓存命中、上下文规模和任务形态影响。仪表盘费用数字来自 [`web/billing.js`](web/billing.js) 中截至 2026-09-10 的公开 API 单价。Kimi 与 DeepSeek 按人民币计算，其他条目按美元计算。模型等效 Token 的权重仍由账户额度变化估计，不使用 API 单价。
+仪表盘以模型原厂公开的 API 单价估算本机用量。价格表按厂商和型号排列，每百万 Token 分为输入、缓存读取、缓存写入和输出四列。点击模型名称可查看来源。模型身份或原厂单价无法确认时，账本保留 Token 并标记待核价。
 
-价卡覆盖本机已经出现过的模型，以及各 Provider 当前可能写入账本的主要型号。缓存读取、缓存写入和输出分别计价；推理 token 是输出的子项，不重复计费。DeepSeek 采集器按每条请求的日志时间计算北京时间高峰价或空闲价。Grok、Gemini 和 OpenAI 的长上下文条件无法从日账本还原，因此使用标准价估算。价表和动态路由规则可通过 `/api/billing` 查看。
-
-| 厂商或服务 | 当前模型路由 | 价格来源 |
-| --- | --- | --- |
-| OpenAI | `gpt-6-astra`、`gpt-5.6-sol` / `gpt-5.6`、`gpt-5.6-terra`、`gpt-5.6-luna` | [OpenAI API Pricing](https://developers.openai.com/api/docs/pricing) |
-| Anthropic | `claude-fable-5-1`、`claude-opus-5`、`claude-sonnet-5`、`claude-haiku-4-5` | [Claude Pricing](https://platform.claude.com/docs/en/about-claude/pricing) |
-| Kimi | 开放平台使用 `kimi-k3`、`kimi-k2.7-code`、`kimi-k2.6`；Kimi Code 使用 `k3`、`k3-256k`、`kimi-for-coding`、`kimi-for-coding-highspeed` | [Kimi 开放平台](https://platform.kimi.com/)；[Kimi Code 模型配置](https://www.kimi.com/code/docs/kimi-code/models.html) |
-| DeepSeek | `deepseek-flash`；旧的 `deepseek-v4-flash` 路由已由 V4.1 Flash 提供服务；`deepseek-v4-pro` 将在北京时间 2026-09-14 12:00 转到 `deepseek-flash` | [DeepSeek 模型与价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) |
-| xAI | `grok-4.6`、`grok-4.5`、`grok-4.3`、`grok-build-0.1` | [xAI API Pricing](https://docs.x.ai/developers/pricing) |
-| Cursor | `composer-2.5`、各 Fast 变体；Router 的模型 ID 为 `auto-smart`，费用按实际选中的模型计算 | [Cursor Models & Pricing](https://cursor.com/docs/models-and-pricing)；[Cursor Available Models](https://prod.cursor.com/help/models-and-usage/available-models) |
-| Google / Meta（Cursor） | `gemini-3.1-pro-preview`、`gemini-3.8-flash`、`muse-spark-1.3` | [Cursor Models & Pricing](https://cursor.com/docs/models-and-pricing) |
+同一模型的官方调用、订阅用量和第三方转发使用同一张价卡。计价使用各型号标注的币种，跨币种汇总时折算为美元。推理 Token 已计入输出。历史用量可以用当前价卡重新估值；套餐额度预测另外根据实际扣减观测校准。详见[价格依据](docs/pricing-sources.md)和[计价实现](web/billing.js)。
 
 ### 预测分层
 
@@ -450,6 +446,8 @@ banked reset 通过 Grok Web 自身的 `ConsumerUiSvc/GetRemainingResets` 只读
 点击顶部 **重置规划**，或在 Codex / Grok 的重置额度栏点击 **查看重置规划**。页面自动读取可用次数、逐张到期时间、周额度与已有预测模型，不需要手工填写 Token 上限。
 
 ### 如何读建议
+
+模型仍在校准时，页面先显示账户余额、自然恢复时间和可用重置券的到期日。距离恢复至少一天时，日均预算等于剩余额度百分点除以剩余天数。它回答“要等到自然恢复，每天平均可用多少额度”。精确兑换时间和 Token 收益需要稳定的扣减记录。
 
 - **近期节奏方案**：依据今日、3 日、7 日加权速率和历史额度拟合，给出建议时间、预计届时剩余百分比、使用后的自然重置时间。
 - **今天优先续工**：预计一天内耗尽且确实要继续工作时，先最大化未来 24 小时可支持量，再优化全期。显示今天获得多少、相对全期方案有无代价；额度为空且持续有需求时可以建议现在重置。
@@ -725,11 +723,11 @@ npm run export:opencode
 
 ```powershell
 node --version
-Test-Path "D:\deepseek-harness\.dsh-home\sessions"
+Test-Path "$HOME\.dsh\sessions"
 npm run export:deepseek-harness
 ```
 
-要求 Node.js `>=22.15`。输出文件是 `usage-logs\deepseek-harness\daily\deepseek-harness-usage.json`。如果 Harness 使用自定义 home，请先设置 `DEEPSEEK_HARNESS_HOME` 或 `DEEPSEEK_HARNESS_SESSION_ROOT`；如果使用自定义 DeepSeek 路由名，再设置 `DEEPSEEK_HARNESS_PROVIDER_IDS`。顶部刷新与每日定时任务都会调用同一采集器。
+要求 Node.js `>=22.15`。输出文件是 `usage-logs\deepseek-harness\daily\deepseek-harness-usage.json`。如果 Harness 使用自定义 home，请设置 `DEEPSEEK_HARNESS_HOME` 或 `DEEPSEEK_HARNESS_SESSION_ROOT`。顶部刷新与每日定时任务都会调用同一采集器。
 
 ### Grok 今天的 token 没出现
 
@@ -824,4 +822,4 @@ node --check web/forecast-model.js
 node --check web/billing.js
 ```
 
-测试覆盖模型等效 Token、模型混合不可辨识时的降级、同日多窗口观测、额度重置分段、Provider 元数据脱敏、Claude 动态窗口与模型过滤、Kimi CLI/桌面事件合并去重、OpenCode 多模型聚合、DeepSeek Harness 多 frame 解码与逐步骤去重、Grok 主会话筛选与分叉去重、Grok Build 缓存输入拆分与跨会话去重、显示设置的过滤与最少一个来源约束，以及按 2026-09-23 API 单价和已公布路由规则估算费用。
+测试覆盖模型等效 Token、模型混合不可辨识时的降级、同日多窗口观测、额度重置分段、Provider 元数据脱敏、Claude 动态窗口与模型过滤、Kimi CLI/桌面事件合并去重、OpenCode 多模型聚合、DeepSeek Harness 多 frame 解码与逐步骤去重、Grok 主会话筛选与分叉去重、Grok Build 缓存输入拆分与跨会话去重、显示设置的过滤与最少一个来源约束，以及官方 API 参考计价、GPT-6.1 Sol 单价与方舟版本映射。

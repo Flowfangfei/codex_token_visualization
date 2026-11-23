@@ -45,7 +45,25 @@ test("model calibration failures suppress numeric planning without discarding re
     assert.equal(result.status, "sampling");
     assert.equal(result.reason, reason);
     assert.equal(result.availableCount, 2);
+    assert.equal(result.accountWindow.remaining, 20);
+    assert.equal(result.accountWindow.resetAt, now + 4 * DAY);
+    assert.equal(result.accountWindow.budgetPerDay, 5);
     assert.equal(result.plan, undefined);
+  }
+});
+
+test("balance guidance uses fresh account facts independently of inventory and local usage", () => {
+  for (const changes of [{ credits: { ok: false } }, { usageFetchedAt: null }]) {
+    const result = planResets(input({ ...changes, remainingPercent: 0 }));
+    assert.equal(result.accountWindow.fresh, true);
+    assert.equal(result.accountWindow.budgetPerDay, 0);
+    assert.equal(result.plan, undefined);
+  }
+  const stale = planResets(input({ fetchedAt: iso(now - 7 * HOUR) }));
+  assert.equal(stale.accountWindow.fresh, false);
+  assert.equal(stale.accountWindow.budgetPerDay, null);
+  for (const changes of [{ resetAt: iso(now) }, { remainingPercent: null }]) {
+    assert.equal(planResets(input(changes)).accountWindow, null);
   }
 });
 

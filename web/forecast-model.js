@@ -298,7 +298,13 @@
       for (let index = 1; index < points.length; index += 1) {
         const current = points[index];
         const deltaPercent = Number(current.usedPercent) - Number(anchor.usedPercent);
-        if (deltaPercent < 0.05) continue;
+        const minimumDelta = Math.max(0.05, Number(anchor.minimumDeltaPercent) || 0);
+        if (deltaPercent < minimumDelta) continue;
+        // A saturated counter no longer measures all work in the interval.
+        if (anchor.provenance === "codex-local-calls" && Number(current.usedPercent) >= 100) {
+          anchor = current;
+          continue;
+        }
         const deltaTokens = Number(current.totalTokens) - Number(anchor.totalTokens);
         if (deltaTokens <= 0) {
           anchor = current;
@@ -314,6 +320,7 @@
           deltaPercent,
           deltaTokens,
           modelDeltas,
+          provenance: anchor.provenance || null,
         });
         anchor = current;
       }
@@ -327,6 +334,13 @@
     if (!Number.isFinite(ended) || !Number.isFinite(reference)) return 1;
     const ageDays = Math.max(0, (reference - ended) / 86400000);
     return Math.pow(0.5, ageDays / halfLifeDays);
+  }
+
+  function selectIndependentIntervals(intervals) {
+    const local = (intervals || []).filter((entry) => entry.provenance === "codex-local-calls");
+    return (intervals || []).filter((entry) => entry.provenance === "codex-local-calls" || !local.some((other) =>
+      Date.parse(entry.startedAt) < Date.parse(other.endedAt)
+      && Date.parse(entry.endedAt) > Date.parse(other.startedAt)));
   }
 
   function median(values) {
@@ -371,24 +385,27 @@
     const slope = slopeForWeights(robustWeights);
     if (!Number.isFinite(slope) || slope <= 0) return null;
     const weightTotal = robustWeights.reduce((sum, value) => sum + value, 0);
-    const meanY = valid.reduce(
-      (sum, interval, index) => sum + robustWeights[index] * Number(interval.deltaPercent),
-      0
-    ) / weightTotal;
+    const meanY = valid.reduce((sum, interval, index) =>
+      sum + robustWeights[index] * Number(interval.deltaPercent), 0) / weightTotal;
     const residualVariance = valid.reduce((sum, interval, index) => {
       const residual = Number(interval.deltaPercent) - slope * Number(interval.deltaTokens);
       return sum + robustWeights[index] * residual ** 2;
     }, 0);
-    const totalVariance = valid.reduce((sum, interval, index) => {
-      const centered = Number(interval.deltaPercent) - meanY;
-      return sum + robustWeights[index] * centered ** 2;
-    }, 0);
+    const squaredMagnitude = valid.reduce((sum, interval, index) =>
+      sum + robustWeights[index] * Number(interval.deltaPercent) ** 2, 0);
+    const totalVariance = valid.reduce((sum, interval, index) =>
+      sum + robustWeights[index] * (Number(interval.deltaPercent) - meanY) ** 2, 0);
+    // A constant target has no explained variance. It is only an exact fit when
+    // the residual is also zero, not simply because the denominator vanished.
+    const rSquared = totalVariance > 1e-12 ? 1 - residualVariance / totalVariance
+      : residualVariance <= 1e-12 ? 1 : 0;
     return {
       slope,
       intercept: 0,
-      rSquared: totalVariance > 0 ? 1 - residualVariance / totalVariance : 1,
+      rSquared,
       sampleCount: valid.length,
       effectiveSampleWeight: weightTotal,
+      relativeError: Math.sqrt(residualVariance / squaredMagnitude),
       halfLifeDays,
     };
   }
@@ -427,7 +444,28 @@
     const support = Object.fromEntries(names.map((name) => [name, valid.filter((entry) =>
       (Number(entry.modelDeltas?.[name]) || 0) / entry.deltaTokens >= 0.05).length]));
     const unsupportedModels = names.filter((name) => name === OTHER_MODEL || support[name] < 3);
-    const base = { ready: false, support, requiredIntervals: 3, unsupportedModels };
+    const modelEvidence = names.map((name) => {
+      const homogeneous = valid.filter((entry) => (Number(entry.modelDeltas?.[name]) || 0) / entry.deltaTokens >= 0.95);
+      const evaluated = [...homogeneous].sort((a, b) => String(a.endedAt).localeCompare(String(b.endedAt))).slice(-5);
+      const rates = evaluated.map((entry) => entry.deltaPercent / entry.deltaTokens);
+      const spread = rates.length ? Math.max(...rates) / Math.min(...rates) : null;
+      const validated = homogeneous.length >= 3 && spread <= 2;
+      return { name, intervalCount: support[name], homogeneousIntervalCount: homogeneous.length,
+        evaluatedIntervalCount: evaluated.length,
+        validated, rateSpread: spread,
+        percentPerMillion: validated ? median(rates) * TOKEN_SCALE : null,
+        reason: homogeneous.length < 3 ? "insufficient-homogeneous-intervals" : validated ? null : "inconsistent-local-attribution" };
+    });
+    const base = { ready: false, support, requiredIntervals: 3, unsupportedModels, modelEvidence };
+    // Account-wide limits from call responses can move because of delayed or
+    // remote work. Mixed local intervals alone do not identify an individual rate.
+    const localModels = names.filter((name) => valid.some((entry) => entry.provenance === "codex-local-calls"
+      && (Number(entry.modelDeltas?.[name]) || 0) / entry.deltaTokens >= 0.05));
+    const unverifiedLocal = modelEvidence.filter((entry) => localModels.includes(entry.name) && !entry.validated);
+    if (unverifiedLocal.length) return { ...base,
+      unsupportedModels: [...new Set([...unsupportedModels, ...unverifiedLocal.map((entry) => entry.name)])],
+      reason: unverifiedLocal.some((entry) => entry.reason === "inconsistent-local-attribution")
+        ? "local-quota-attribution-unstable" : "model-calibrating" };
     if (!names.length || unsupportedModels.length) return { ...base, reason: "model-calibrating" };
     if (modelFit?.active) {
       const unweighted = names.filter((name) => !modelFit.primaryModels?.includes(name)
@@ -606,6 +644,7 @@
     applyModelWeights,
     buildSegmentIntervals,
     fitSegmentedQuota,
+    selectIndependentIntervals,
     recentModelNames,
     assessModelCalibration,
     fitModelWeightsFromIntervals,

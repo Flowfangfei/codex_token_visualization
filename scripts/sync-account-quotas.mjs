@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, existsSync, mkdirSync, readdirSync, renameSync, unlinkSync, writeFileSync, statSync } from "node:fs";
 import { arch, homedir, hostname, release, type } from "node:os";
-import { dirname, join, resolve, win32 as pathWin32 } from "node:path";
+import { basename, dirname, join, resolve, win32 as pathWin32 } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
@@ -163,6 +163,22 @@ export function aggregateOpenCodeUsageRecords(records, generatedAt = new Date().
     for (const field of fields) day[field] += numberOrZero(record[field]);
     const model = day.models.get(record.modelName) || Object.fromEntries(fields.map((field) => [field, 0]));
     if (record.billingProvider) model.billingProvider = record.billingProvider;
+    // Retain token counts by original API peak window, so future price updates
+    // can revalue a day without trusting stored charges or losing timing.
+    if (Array.isArray(record.referenceUsage)) {
+      model.referenceUsage ||= [];
+      for (const usage of record.referenceUsage) {
+        if (!["peak", "off_peak"].includes(usage?.window)) continue;
+        let bucket = model.referenceUsage.find((entry) => entry.window === usage.window);
+        if (!bucket) {
+          bucket = { window: usage.window };
+          model.referenceUsage.push(bucket);
+        }
+        for (const field of fields.filter((name) => name !== "totalCost")) {
+          bucket[field] = numberOrZero(bucket[field]) + numberOrZero(usage[field]);
+        }
+      }
+    }
     for (const field of fields) model[field] += numberOrZero(record[field]);
     day.models.set(record.modelName, model);
     byDay.set(record.date, day);
@@ -282,14 +298,18 @@ export function grokTurnUsageRecord(payload, fallbackModel = "unknown-model") {
     : modelEntries.length
       ? modelEntries
       : [{ modelName: fallbackModel, ...usage }];
-  const promptId = update.prompt_id || payload?.params?._meta?.promptId || null;
+  const promptId = update.prompt_id || update.promptId || payload?.params?._meta?.promptId || null;
   const eventId = payload?.params?._meta?.eventId || null;
 
   return {
     date,
     ...usage,
     models,
-    dedupeKey: promptId ? `prompt:${promptId}` : eventId ? `event:${eventId}` : null,
+    dedupeKey: promptId ? `prompt:${promptId}` : eventId ? `event:${eventId}`
+      : `usage:${createHash("sha256").update(JSON.stringify([
+        grokBuildTimestamp(payload?.params?._meta?.agentTimestampMs ?? payload?.timestamp), usage,
+        [...models].sort((a, b) => a.modelName.localeCompare(b.modelName)),
+      ])).digest("hex")}`,
   };
 }
 
@@ -512,6 +532,19 @@ function deepSeekHarnessStepKey(data) {
   return Number.isInteger(turn) && Number.isInteger(step) ? `${turn}:${step}` : null;
 }
 
+function deepSeekHarnessCallId(kind, id) {
+  if (typeof id !== "string" || !id.trim()) return null;
+  return createHash("sha256").update(`${kind}\0${id}`).digest("hex");
+}
+
+function deepSeekHarnessStreamUsage(stream) {
+  let usage = null;
+  for (const entry of Array.isArray(stream) ? stream : []) {
+    if (entry?.chunk?.type === "usage") usage = deepSeekHarnessUsage(entry.chunk.usage) || usage;
+  }
+  return usage;
+}
+
 function sanitizedDeepSeekHarnessEvent(record) {
   if (!record || typeof record !== "object") return null;
   if (record.type === "session") {
@@ -530,7 +563,7 @@ function sanitizedDeepSeekHarnessEvent(record) {
     const usage = deepSeekHarnessUsage(record.data.chunk.usage);
     return key && usage ? { type: record.type, time: record.time, key, usage } : null;
   }
-  if (record.type === "assistant/message") {
+  if (record.type === "assistant/message" || record.type === "assistant/attempt") {
     const key = deepSeekHarnessStepKey(record.data);
     if (!key) return null;
     return {
@@ -538,6 +571,16 @@ function sanitizedDeepSeekHarnessEvent(record) {
       time: record.time,
       key,
       route: deepSeekHarnessRoute(record.data?.message?.source),
+      callId: deepSeekHarnessCallId("assistant", record.data?.message?.id),
+      usage: deepSeekHarnessUsage(record.data?.usage) || deepSeekHarnessStreamUsage(record.data?.stream),
+    };
+  }
+  if (record.type === "compaction/summary" || record.type === "session/title-llm-request") {
+    return {
+      type: record.type,
+      time: record.time,
+      route: deepSeekHarnessRoute(record.data?.route) || deepSeekHarnessRoute(record.data),
+      callId: deepSeekHarnessCallId("compaction", record.data?.compactionId),
       usage: deepSeekHarnessUsage(record.data?.usage),
     };
   }
@@ -586,7 +629,7 @@ function deepSeekHarnessSessionFiles(root) {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       const entryPath = join(directory, entry.name);
       if (entry.isDirectory()) pending.push(entryPath);
-      else if (entry.isFile() && (entry.name === "session.jsonl.zstd" || entry.name === "session.jsonl")) {
+      else if (entry.isFile() && /^session(?:\.v[1-4])?\.jsonl(?:\.zstd)?$/.test(entry.name)) {
         files.push(entryPath);
       }
     }
@@ -597,13 +640,35 @@ function deepSeekHarnessSessionFiles(root) {
 export function aggregateDeepSeekHarnessEvents(
   sessions,
   generatedAt = new Date().toISOString(),
-  { providerIds = ["deepseek", "deepseek-official"], sourceStats = {} } = {},
+  { billingProviders = {}, sourceStats = {} } = {},
 ) {
-  const allowedProviders = new Set(providerIds.map((value) => String(value).trim().toLowerCase()).filter(Boolean));
   const records = [];
+  const calls = new Map();
+  let duplicateRecords = 0;
+  let duplicateUnmeteredRecords = 0;
 
-  for (const events of sessions || []) {
+  function addCall(step, sessionIndex, ordinal) {
+    if (!step.date) return;
+    // IDs survive seeded/subagent history copies. Legacy logs without IDs need
+    // an exact timestamp and usage match; never deduplicate solely by turn/step.
+    const key = step.callId ? `id:${step.callId}`
+      : step.eventTime !== null && step.eventTime !== undefined
+        ? `event:${createHash("sha256").update(JSON.stringify([
+          step.kind, step.key, toIso(step.eventTime), step.route, step.usage,
+        ])).digest("hex")}`
+        : `local:${sessionIndex}:${ordinal}`;
+    const previous = calls.get(key);
+    if (previous) {
+      if (step.usage && previous.usage) duplicateRecords += 1;
+      else duplicateUnmeteredRecords += 1;
+      // A copied final record may be more complete than a partially settled one.
+      if (step.usage && (!previous.usage || step.usage.totalTokens > previous.usage.totalTokens)) calls.set(key, step);
+    } else calls.set(key, step);
+  }
+
+  for (const [sessionIndex, events] of (sessions || []).entries()) {
     const steps = new Map();
+    const auxiliary = [];
     let route = null;
     let sessionTime = null;
     for (const event of events || []) {
@@ -617,42 +682,93 @@ export function aggregateDeepSeekHarnessEvents(
       }
       if (event.type === "assistant/chunk") {
         steps.set(event.key, {
+          key: event.key,
           route,
           date: deepSeekHarnessDate(event.time, sessionTime),
           time: event.time ?? sessionTime,
+          eventTime: event.time,
           usage: event.usage,
+          kind: "assistant",
         });
         continue;
       }
-      if (event.type === "assistant/message") {
+      if (event.type === "assistant/message" || event.type === "assistant/attempt") {
         const previous = steps.get(event.key);
-        if (!previous && !event.usage) continue;
         steps.set(event.key, {
           route: event.route || previous?.route || route,
           date: deepSeekHarnessDate(event.time, sessionTime) || previous?.date || null,
           time: event.time ?? previous?.time ?? sessionTime,
+          eventTime: event.time ?? previous?.eventTime,
+          key: event.key,
+          callId: event.callId || previous?.callId,
           usage: event.usage || previous?.usage,
+          kind: "assistant",
+        });
+      }
+      if (event.type === "compaction/summary" || event.type === "session/title-llm-request") {
+        auxiliary.push({
+          route: event.route || route,
+          date: deepSeekHarnessDate(event.time, sessionTime),
+          time: event.time ?? sessionTime,
+          eventTime: event.time,
+          callId: event.callId,
+          usage: event.usage,
+          kind: event.type === "compaction/summary" ? "compaction" : "title",
         });
       }
     }
 
-    for (const step of steps.values()) {
-      const providerId = String(step.route?.provider || "").toLowerCase();
-      if (!step.date || !step.usage || !allowedProviders.has(providerId)) continue;
-      const modelName = `${step.route.provider}/${step.route.model}`;
-      const estimate = Billing.estimateUsageCost(step.usage, modelName, { at: step.time });
-      records.push({
-        date: step.date,
-        modelName,
-        ...step.usage,
-        totalCost: Math.round(estimate.amount * 1e6) / 1e6,
-        costCurrency: estimate.currency,
-        billingWindow: estimate.window,
-      });
-    }
+    let ordinal = 0;
+    for (const step of [...steps.values(), ...auxiliary]) addCall(step, sessionIndex, ordinal++);
   }
 
+  const unmeteredByDay = new Map();
+  let compactionRequests = 0;
+  for (const step of calls.values()) {
+    if (!step.usage) {
+      unmeteredByDay.set(step.date, (unmeteredByDay.get(step.date) || 0) + 1);
+      continue;
+    }
+    if (step.kind === "compaction") compactionRequests += 1;
+    const providerId = String(step.route?.provider || "").toLowerCase();
+    const modelName = step.route ? `${step.route.provider}/${step.route.model}` : "unknown-route";
+    const billingProvider = (Object.hasOwn(billingProviders, providerId) ? billingProviders[providerId] : null)
+      || (providerId === "deepseek-account" ? "deepseek" : providerId);
+    const estimate = Billing.estimateUsageCost({ ...step.usage, billingProvider }, modelName, { at: step.time });
+    records.push({
+      date: step.date,
+      modelName,
+      billingProvider,
+      ...step.usage,
+      totalCost: Math.round(estimate.amount * 1e6) / 1e6,
+      costCurrency: estimate.currency,
+      billingWindow: estimate.window,
+      referenceUsage: [{ window: estimate.window,
+        inputTokens: step.usage.inputTokens, cacheReadTokens: step.usage.cacheReadTokens,
+        cacheCreationTokens: step.usage.cacheCreationTokens, outputTokens: step.usage.outputTokens,
+        reasoningOutputTokens: step.usage.reasoningOutputTokens,
+        totalTokens: step.usage.totalTokens }],
+    });
+  }
+
+  const currencies = new Set(records.filter((record) => record.totalCost > 0).map((record) => record.costCurrency));
+  const costCurrency = currencies.size === 1 ? [...currencies][0] : currencies.size ? "USD" : "CNY";
+  for (const record of records) {
+    if (record.costCurrency !== costCurrency && record.totalCost > 0) {
+      record.totalCost = Billing.toUsd(record.totalCost, record.costCurrency);
+    }
+    record.costCurrency = costCurrency;
+  }
+  // Keep days with incomplete calls visible without inventing token amounts.
   const snapshot = aggregateOpenCodeUsageRecords(records, generatedAt);
+  for (const date of unmeteredByDay.keys()) {
+    if (!snapshot.daily.some((day) => day.date === date)) snapshot.daily.push({
+      date, inputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0,
+      cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 0, totalCost: 0,
+      modelsUsed: [], modelBreakdowns: [],
+    });
+  }
+  snapshot.daily.sort((left, right) => left.date.localeCompare(right.date));
   const peakCost = records.reduce((sum, record) => sum + (record.billingWindow === "peak" ? record.totalCost : 0), 0);
   const offPeakCost = records.reduce((sum, record) => sum + (record.billingWindow === "peak" ? 0 : record.totalCost), 0);
   const byDay = new Map();
@@ -673,13 +789,18 @@ export function aggregateDeepSeekHarnessEvents(
     source: "deepseek-harness",
     provider: "deepseek-harness-session-zstd",
     recordCount: records.length,
-    providerFilter: [...allowedProviders],
-    costCurrency: "CNY",
+    duplicateRecords,
+    duplicateUnmeteredRecords,
+    compactionRequests,
+    unmeteredRequests: [...unmeteredByDay.values()].reduce((sum, count) => sum + count, 0),
+    costCurrency,
     timedBilling: true,
     daily: snapshot.daily.map((day) => ({
       ...day,
       timedBilling: true,
-      costCurrency: "CNY",
+      costCurrency,
+      unmeteredRequests: unmeteredByDay.get(day.date) || 0,
+      meteredRequests: (byDay.get(day.date)?.peakRequests || 0) + (byDay.get(day.date)?.offPeakRequests || 0),
       ...(byDay.get(day.date) || { peakCost: 0, offPeakCost: 0, peakRequests: 0, offPeakRequests: 0 }),
     })),
     totals: {
@@ -692,16 +813,32 @@ export function aggregateDeepSeekHarnessEvents(
 }
 
 export function readDeepSeekHarnessUsage(provider) {
-  const sessionRoot = provider?.usage?.sessionRoot
-    || process.env.DEEPSEEK_HARNESS_SESSION_ROOT
-    || join(process.env.DEEPSEEK_HARNESS_HOME || "D:\\deepseek-harness\\.dsh-home", "sessions");
-  if (!existsSync(sessionRoot)) throw new Error("DeepSeek Harness session directory was not found");
+  const configPath = process.env.DEEPSEEK_HARNESS_CONFIG_PATH || join(USAGE_ROOT, "deepseek-harness-config.json");
+  const config = existsSync(configPath) ? readJson(configPath) : {};
+  const roots = provider?.usage?.sessionRoot ? [provider.usage.sessionRoot]
+    : provider?.usage?.sessionRoots || PROVIDER_BY_ID.get("deepseek-harness").usage.sessionRoots;
+  const availableRoots = [...new Set(roots.map((root) => resolve(root)))].filter(existsSync);
+  if (!availableRoots.length) throw new Error("DSH Desktop/CLI session directory was not found; configure DEEPSEEK_HARNESS_SESSION_ROOT");
 
-  const files = deepSeekHarnessSessionFiles(sessionRoot);
+  // Desktop and CLI can share sessions, or retain copies after a home migration.
+  const candidates = availableRoots.flatMap(deepSeekHarnessSessionFiles);
+  const bySession = new Map();
+  const fileVersion = (file) => Number(basename(file).match(/\.v(\d+)\./)?.[1] || 1);
+  for (const file of candidates) {
+    const key = basename(dirname(file));
+    const previous = bySession.get(key);
+    if (!previous || fileVersion(file) > fileVersion(previous)
+      || (fileVersion(file) === fileVersion(previous) && statSync(file).mtimeMs > statSync(previous).mtimeMs)) {
+      bySession.set(key, file);
+    }
+  }
+  const files = [...bySession.values()].sort();
   if (!files.length) throw new Error("DeepSeek Harness has no session logs");
   const sessions = [];
   const sourceStats = {
     scannedFiles: files.length,
+    sourceRootCount: availableRoots.length,
+    duplicateSessionFiles: candidates.length - files.length,
     decodedFiles: 0,
     unreadableFiles: 0,
     decodedFrames: 0,
@@ -725,7 +862,7 @@ export function readDeepSeekHarnessUsage(provider) {
   }
   if (!sourceStats.decodedFiles) throw new Error("DeepSeek Harness session logs could not be decoded");
   return aggregateDeepSeekHarnessEvents(sessions, new Date().toISOString(), {
-    providerIds: provider?.usage?.providerIds,
+    billingProviders: config.billingProviders || {},
     sourceStats,
   });
 }
@@ -767,7 +904,7 @@ function grokBuildUsageRecord(value, { modelName, timestampMs, dedupeKey }) {
   };
 }
 
-export function parseGrokBuildUsageJsonl(text, { sourceKey = "session" } = {}) {
+export function parseGrokBuildUsageJsonl(text) {
   const records = [];
   let invalidLines = 0;
   let completedTurns = 0;
@@ -792,7 +929,8 @@ export function parseGrokBuildUsageJsonl(text, { sourceKey = "session" } = {}) {
       missingTimestamps += 1;
       continue;
     }
-    const promptId = String(update.prompt_id ?? update.promptId ?? "").trim();
+    const promptId = String(update.prompt_id ?? update.promptId ?? event?.params?._meta?.promptId ?? "").trim();
+    const eventId = event?.params?._meta?.eventId;
     const modelUsage = update.usage.modelUsage;
     const modelEntries = modelUsage && typeof modelUsage === "object" && !Array.isArray(modelUsage)
       ? Object.entries(modelUsage).filter(([, usage]) => usage && typeof usage === "object")
@@ -802,7 +940,9 @@ export function parseGrokBuildUsageJsonl(text, { sourceKey = "session" } = {}) {
     for (const [modelName, usage] of usages.sort(([left], [right]) => left.localeCompare(right))) {
       const recordKey = promptId
         ? `${promptId}\0${modelName}`
-        : `${sourceKey}\0${index + 1}\0${modelName}`;
+        : eventId ? `event:${eventId}\0${modelName}`
+          : `usage:${timestampMs}\0${modelName}\0${createHash("sha256")
+            .update(JSON.stringify(canonicalJson(usage))).digest("hex")}`;
       const record = grokBuildUsageRecord(usage, { modelName, timestampMs, dedupeKey: recordKey });
       if (record) records.push(record);
     }
@@ -872,7 +1012,7 @@ export function readGrokBuildUsage(provider) {
   };
   for (const filePath of files) {
     try {
-      const parsed = parseGrokBuildUsageJsonl(readFileSync(filePath, "utf8"), { sourceKey: filePath });
+      const parsed = parseGrokBuildUsageJsonl(readFileSync(filePath, "utf8"));
       records.push(...parsed.records);
       sourceStats.readFiles += 1;
       sourceStats.invalidLines += parsed.invalidLines;
@@ -1848,7 +1988,7 @@ async function fetchCursorUsageEvents(credentials) {
   const daysToFetch = 90;
   const endDate = Date.now();
   const startDate = endDate - daysToFetch * 24 * 60 * 60 * 1000;
-  const events = [];
+  const pages = [];
 
   for (let page = 1; page <= 20; page += 1) {
     const response = await fetch("https://cursor.com/api/dashboard/get-filtered-usage-events", {
@@ -1864,9 +2004,41 @@ async function fetchCursorUsageEvents(credentials) {
       : Array.isArray(payload?.events)
         ? payload.events
         : [];
-    events.push(...pageEvents);
+    pages.push(pageEvents);
     if (pageEvents.length < pageSize || payload?.hasMore === false) break;
   }
+
+  return aggregateCursorUsageEvents(pages, new Date().toISOString(), daysToFetch);
+}
+
+function canonicalJson(value) {
+  if (Array.isArray(value)) return value.map(canonicalJson);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonicalJson(value[key])]));
+}
+
+export function aggregateCursorUsageEvents(pages, generatedAt = new Date().toISOString(), rangeDays = 90) {
+  const events = [], byId = new Map(), priorCounts = new Map();
+  let rawEventCount = 0;
+  for (const page of pages || []) {
+    const pageCounts = new Map();
+    for (const event of page || []) {
+      rawEventCount += 1;
+      const id = event?.requestId ?? event?.request_id ?? event?.eventId ?? event?.event_id ?? event?.id;
+      if ((typeof id === "string" && id.trim()) || typeof id === "number") {
+        byId.set(String(id), event);
+        continue;
+      }
+      // Preserve equal independent rows within a page. Across overlapping pages,
+      // take the greatest observed multiplicity of an exactly matching event.
+      const key = createHash("sha256").update(JSON.stringify(canonicalJson(event))).digest("hex");
+      const occurrence = (pageCounts.get(key) || 0) + 1;
+      pageCounts.set(key, occurrence);
+      if (occurrence > (priorCounts.get(key) || 0)) events.push(event);
+    }
+    for (const [key, count] of pageCounts) priorCounts.set(key, Math.max(count, priorCounts.get(key) || 0));
+  }
+  events.push(...byId.values());
 
   const byDay = new Map();
   for (const event of events) {
@@ -1945,9 +2117,12 @@ async function fetchCursorUsageEvents(credentials) {
   );
   return {
     source: "cursor",
-    generatedAt: new Date().toISOString(),
+    generatedAt,
     provider: "cursor-usage-events",
-    rangeDays: daysToFetch,
+    rangeDays,
+    recordCount: events.length,
+    rawRecordCount: rawEventCount,
+    duplicateRecords: rawEventCount - events.length,
     daily,
     totals,
   };
@@ -2274,12 +2449,12 @@ function kimiUsageSources() {
 }
 
 function kimiUsageRecordKey(record) {
-  return createHash("sha256").update(JSON.stringify({
+  return createHash("sha256").update(JSON.stringify(canonicalJson({
     time: record?.time ?? null,
     model: record?.model ?? null,
     usageScope: record?.usageScope ?? null,
     usage: record?.usage ?? null,
-  })).digest("hex");
+  }))).digest("hex");
 }
 
 export function aggregateKimiUsageRecords(records, generatedAt = new Date().toISOString()) {
@@ -2356,7 +2531,7 @@ export function aggregateKimiUsageRecords(records, generatedAt = new Date().toIS
 export function mergeKimiUsageSourceRecords(sources, generatedAt = new Date().toISOString()) {
   const merged = [];
   const priorCounts = new Map();
-  const usageSources = [];
+  const usageSources = new Map();
   let deduplicatedRecords = 0;
 
   for (const source of sources || []) {
@@ -2379,28 +2554,29 @@ export function mergeKimiUsageSourceRecords(sources, generatedAt = new Date().to
     for (const [key, count] of sourceCounts) {
       priorCounts.set(key, Math.max(priorCounts.get(key) || 0, count));
     }
-    usageSources.push({
-      id: String(source?.id || "kimi-local"),
-      wireFiles: numberOrZero(source?.wireFiles),
-      usageRecords,
-      acceptedRecords,
-    });
+    const id = String(source?.id || "kimi-local");
+    const summary = usageSources.get(id) || { id, wireFiles: 0, usageRecords: 0, acceptedRecords: 0 };
+    summary.wireFiles += numberOrZero(source?.wireFiles);
+    summary.usageRecords += usageRecords;
+    summary.acceptedRecords += acceptedRecords;
+    usageSources.set(id, summary);
   }
 
   return {
     ...aggregateKimiUsageRecords(merged, generatedAt),
     provider: "kimi-local-wire",
-    usageSources,
+    usageSources: [...usageSources.values()],
     deduplicatedRecords,
   };
 }
 
-function readKimiUsage() {
+export function readKimiUsage(sourceRoots = kimiUsageSources()) {
   const sources = [];
-  for (const source of kimiUsageSources()) {
-    const files = kimiWireFiles(source.root);
-    const records = [];
+  for (const source of sourceRoots) {
+    const files = kimiWireFiles(source.root).sort();
+    if (!files.length) sources.push({ id: source.id, wireFiles: 0, records: [] });
     for (const filePath of files) {
+      const records = [];
       const lines = readFileSync(filePath, "utf8").split(/\r?\n/);
       for (const line of lines) {
         if (!line.trim()) continue;
@@ -2411,8 +2587,8 @@ function readKimiUsage() {
           // A partially written final line is ignored until the next refresh.
         }
       }
+      sources.push({ id: source.id, wireFiles: 1, records });
     }
-    sources.push({ id: source.id, wireFiles: files.length, records });
   }
   return mergeKimiUsageSourceRecords(sources);
 }
@@ -2653,6 +2829,19 @@ export function shouldRecordQuotaObservation(prior, current, fetchedAt) {
 
 function writeQuotaObservation(snapshot, usageAggregate) {
   const source = snapshot.source;
+  let localCalls = null;
+  if (source === "codex") {
+    // Reconstruction may inspect a large resumed chat. Keep it off the request path;
+    // the worker lock deduplicates refreshes and its numerical cache skips unchanged files.
+    const worker = spawn(process.execPath, ["--no-warnings", join(import.meta.dirname, "codex-quota-history.mjs"),
+      "--usage-root", USAGE_ROOT, "--observation-root", OBSERVATION_ROOT,
+      "--codex-root", process.env.CODEX_HOME || join(homedir(), ".codex")], {
+      cwd: ROOT, windowsHide: true, detached: true, stdio: "ignore",
+    });
+    worker.on("error", () => {});
+    worker.unref();
+    localCalls = { background: true };
+  }
   const history = allObservations(source);
   const filesBeforeWrite = observationFiles(source);
   const rollingFile = observationFile(source);
@@ -2701,7 +2890,7 @@ function writeQuotaObservation(snapshot, usageAggregate) {
     });
   }
   if (!additions.length && !migrationRequired && existsSync(rollingFile)) {
-    return { recorded: false, file: rollingFile, reason: "unchanged observations" };
+    return { recorded: false, file: rollingFile, reason: "unchanged observations", localCalls };
   }
 
   const observations = mergeObservationHistory(history, additions);
@@ -2711,6 +2900,7 @@ function writeQuotaObservation(snapshot, usageAggregate) {
   }
   return {
     recorded: true,
+    localCalls,
     file: filePath,
     windowCount: additions.length,
     windows: additions.map((observation) => ({

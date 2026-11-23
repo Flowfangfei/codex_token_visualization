@@ -4,3 +4,6 @@ usage-logs/
 verification/
 node_modules/
 .DS_Store
+
+/docs/ai-collaboration/private/
+/打开仪表盘.lnk

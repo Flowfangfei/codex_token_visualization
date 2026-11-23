@@ -323,23 +323,15 @@ function chartCost(day) {
   return currentView === "overview" ? estimated.usd : estimated.amount;
 }
 
-function totalsCost(totals, days) {
-  if (days.length) return Billing.estimatePeriodCost(days).amount;
-  return Number(totals?.costUSD ?? totals?.totalCost ?? totals?.cost) || 0;
-}
-
-function costCurrency(days, totals) {
-  if (days.length) return Billing.estimatePeriodCost(days).currency;
-  return totals?.costCurrency || "USD";
-}
-
 function billingCaption(days = []) {
-  const unpriced = days.reduce((sum, day) => sum + Billing.estimateDayCost(day).unmatchedTokens, 0);
-  if (unpriced) return `已核价部分估算；另有 ${formatCompact(unpriced)} Token 待核价`;
-  if (days.some((day) => dayModels(day).some((model) => model.billingProvider))) return "按服务商与完整模型路由估算，来源与核验日期见价表";
-  const timed = days.some((day) => day?.timedBilling || day?.costCurrency === "CNY");
-  if (timed) return `按 ${Billing.PRICE_AS_OF} 官方价卡、请求时间峰谷计价`;
-  return `按 ${Billing.PRICE_AS_OF} 官方 API 单价估算，不等同订阅额度`;
+  const estimates = days.map((day) => Billing.estimateDayCost(day));
+  const unpriced = estimates.reduce((sum, day) => sum + day.unmatchedTokens, 0);
+  const notes = ["按原厂 API 单价估算"];
+  if (estimates.some((day) => day.assumptions?.includes("off_peak_without_request_time"))) {
+    notes.push("缺少请求时段的分时用量按非高峰价估算");
+  }
+  if (unpriced) notes.push(`${formatCompact(unpriced)} Token 待核价`);
+  return notes.join(" · ");
 }
 
 function totalsTokens(totals, days) {
@@ -486,7 +478,8 @@ function localUsageDays(snapshot) {
 }
 
 function buildForecastRate(days, fallbackDailyTokens, context = {}, modelFit = null) {
-  const observations = (context.observations || []).map((point) => ({ ...point,
+  const observations = (context.observations || []).filter((point) => point.provenance !== "codex-local-calls")
+    .map((point) => ({ ...point,
     demandTokens: modelFit?.active ? globalThis.ForecastModel.equivalentTokensForDay({
       totalTokens: point.totalTokens,
       modelBreakdowns: Object.entries(point.models || {}).map(([modelName, totalTokens]) => ({ modelName, totalTokens })),
@@ -585,12 +578,15 @@ function mapQuotaObservation(observation) {
     usageTotalTokens: Number.isFinite(Number(observation.totalTokens)) ? Number(observation.totalTokens) : null,
     modelTotals: observation.models || {},
     segment: observation.segment,
+    provenance: observation.provenance || null,
+    minimumDeltaPercent: observation.minimumDeltaPercent,
     observation: true,
   };
 }
 
 function quotaObservationsShareSegment(previous, current) {
   if (!previous || !current || previous.windowName !== current.windowName) return false;
+  if (previous.provenance !== current.provenance) return false;
   const previousSegment = previous.segment === null || previous.segment === undefined ? null : String(previous.segment);
   const currentSegment = current.segment === null || current.segment === undefined ? null : String(current.segment);
   if (previousSegment !== null && currentSegment !== null && previousSegment !== currentSegment) return false;
@@ -615,7 +611,10 @@ function quotaObservationSegments(quotaData, activeWindowName = null) {
       (!resolvedWindowName || observation.windowName === resolvedWindowName))
     .sort((a, b) => String(a.fetchedAt || "").localeCompare(String(b.fetchedAt || "")));
   const segments = [];
-  observations.forEach((observation) => {
+  // Separate counter bases before forming segments. Interleaving the daily export
+  // and exact local calls would create false counter drops and lose both histories.
+  const origins = [...new Set(observations.map((point) => point.provenance || "exported-usage"))];
+  origins.forEach((origin) => observations.filter((point) => (point.provenance || "exported-usage") === origin).forEach((observation) => {
     const currentSegment = segments.at(-1);
     const previous = currentSegment?.at(-1);
     if (!currentSegment || !quotaObservationsShareSegment(previous, observation)) {
@@ -623,13 +622,15 @@ function quotaObservationSegments(quotaData, activeWindowName = null) {
     } else {
       currentSegment.push(observation);
     }
-  });
-  return segments.map((segment) => segment.map(mapQuotaObservation));
+  }));
+  return segments.sort((a, b) => String(a.at(-1)?.fetchedAt).localeCompare(String(b.at(-1)?.fetchedAt)))
+    .map((segment) => segment.map(mapQuotaObservation));
 }
 
 function quotaHistoryIntervals(quotaData, windowName = null) {
   const segments = quotaObservationSegments(quotaData, windowName);
-  return globalThis.ForecastModel?.buildSegmentIntervals(segments) || [];
+  return globalThis.ForecastModel?.selectIndependentIntervals(
+    globalThis.ForecastModel.buildSegmentIntervals(segments)) || [];
 }
 
 function quotaWindowPoints(quotaData, activeWindowName = null) {
@@ -904,6 +905,7 @@ function modelFitStatus(modelFit) {
   if (modelFit?.reason === "model-calibrating") return "近期模型尚待额度校准，不沿用其他模型权重；历史记录保留";
   if (modelFit?.reason === "model-mix-changed") return "模型组合已变化，原始 Token 比率暂不适用；等待模型权重校准";
   if (modelFit?.reason === "model-fit-unstable") return "近期模型实际扣减与拟合偏差过大，暂缓数值预测；历史记录保留";
+  if (modelFit?.reason === "local-quota-attribution-unstable") return "本机调用与账户扣减的比率不稳定，暂缓数值预测";
   const sampleCount = modelFit?.sampleCount || 0;
   const requiredSamples = modelFit?.requiredSamples || 7;
   const sampleUnit = modelFit?.intervalMode ? "跨周期有效区间" : "同周期观测点";
@@ -911,6 +913,15 @@ function modelFitStatus(modelFit) {
   if (modelFit?.reason === "stable-model-mix") return "模型占比变化不足，暂时无法可靠区分模型权重";
   if (modelFit?.reason === "single-model-mix") return "当前周期只有一个主要模型，不需要模型换算";
   return "模型权重尚未通过稳定性检查，继续使用原始 Token";
+}
+
+function modelCalibrationEvidence(calibration) {
+  return (calibration?.modelEvidence || []).map((entry) => {
+    const status = entry.validated ? `近期主模型样本比率稳定，约 ${entry.percentPerMillion.toFixed(2)}% / 百万 Token`
+      : entry.reason === "inconsistent-local-attribution" ? `近期 ${entry.evaluatedIntervalCount} 个主模型样本比率相差 ${entry.rateSpread.toFixed(1)} 倍，归因未通过`
+      : "独立样本不足";
+    return `${entry.name}：${entry.intervalCount} 个含该模型区间、${entry.homogeneousIntervalCount} 个单模型为主区间；${status}`;
+  }).join("。 ");
 }
 
 function renderAccountRunway(forecast) {
@@ -983,7 +994,8 @@ function renderAccountRunway(forecast) {
     els.forecastAdvice.innerHTML = "<strong>受限期间需求尚不明确。</strong><span>可观测时段不足，暂缓耗尽时间与重置收益预测。官方余额仍正常展示；有工作待完成且额度已用尽时，可考虑最早到期的 reset。</span>";
   } else if (account.type === "percent" && !forecast.calibration?.ready) {
     const pending = (forecast.calibration?.unsupportedModels || []).join("、");
-    els.forecastAdvice.innerHTML = `<strong>模型额度校准中。</strong><span>${escapeHtml(modelFitStatus(forecast.modelFit))}。${pending ? `待校准：${escapeHtml(pending)}。` : ""}主要模型至少需要 3 个有效扣减区间，并通过模型权重或稳定组合检查；反复刷新但没有新增消耗不会增加有效样本。官方余额和重置时间仍正常展示。</span>`;
+    const evidence = modelCalibrationEvidence(forecast.calibration);
+    els.forecastAdvice.innerHTML = `<strong>模型额度校准中。</strong><span>${escapeHtml(modelFitStatus(forecast.modelFit))}。${pending ? `待校准：${escapeHtml(pending)}。` : ""}${escapeHtml(evidence)}。本机调用记录正在自动补采；账户额度也可能受其他设备或延迟扣减影响。主要模型需至少 3 个比率稳定的独立扣减区间。官方余额和重置时间仍正常展示。</span>`;
   } else if (account.type === "percent") {
     const intervalCount = fit?.intervalCount || 0;
     const requiredIntervals = fit?.requiredIntervals || 2;
@@ -1308,8 +1320,9 @@ function renderMetrics(days, totals, view, bundle = {}) {
   const latest = days.at(-1);
   const latestTotal = Number(latest.totalTokens) || 0;
   const totalTokenCount = totalsTokens(totals, days);
-  const totalCost = view === "overview" ? Billing.estimateDaysCost(days) : totalsCost(totals, days);
-  const currency = costCurrency(days, totals);
+  const periodCost = Billing.estimatePeriodCost(days);
+  const totalCost = view === "overview" ? periodCost.usd : periodCost.amount;
+  const currency = periodCost.currency;
   const totalParts = tokenParts(totals?.totalTokens ? totals : days.reduce(
     (sum, day) => {
       const parts = tokenParts(day);
@@ -1327,13 +1340,13 @@ function renderMetrics(days, totals, view, bundle = {}) {
   if (view === "overview") {
     const recentCost = sumRecent(days, dayCost, 30);
     const recentTotal = sumRecent(days, (day) => Number(day.totalTokens) || 0, 30);
-    const sourceCount = Object.values(bundle).filter((snapshot) => snapshot?.latestFile).length;
+    const sourceCount = overviewProviders().filter((provider) => bundle[provider.id]?.latestFile).length;
 
     const today = days.find((day) => dayKey(day) === localDateKey());
     renderMetric("今日总用量", formatCompact(Number(today?.totalTokens) || 0), `${localDateKey()} · ${formatCost(today ? dayCost(today) : 0)}`);
     renderMetric("累计 Token", formatCompact(totalTokenCount), `最近 30 天 ${formatCompact(recentTotal)}`);
     renderMetric("近 30 日费用", formatCost(recentCost), `累计 ${formatCost(totalCost)} · ${billingCaption(days)}`);
-    renderMetric("活跃来源", `${sourceCount || activeAgentCount(days)} 个`, visibleProviders().map((entry) => entry.shortLabel || entry.label).join(" / "));
+    renderMetric("活跃来源", `${sourceCount || activeAgentCount(days)} 个`, overviewProviders().map((entry) => entry.shortLabel || entry.label).join(" / "));
     return;
   }
 
@@ -1649,6 +1662,13 @@ function modelNames(day) {
   return [];
 }
 
+function modelDisplayName(model) {
+  if (!model.rate) return model.name;
+  const separator = model.name.indexOf(" · ");
+  const source = separator >= 0 ? model.name.slice(0, separator + 3) : "";
+  return source + model.rate.label;
+}
+
 function renderModels(days) {
   els.modelList.replaceChildren();
   if (els.billingAsOfPill) {
@@ -1666,11 +1686,11 @@ function renderModels(days) {
     const row = document.createElement("div");
     row.className = "model-row";
     const rateText = model.matched
-      ? `${escapeHtml(model.rate.label)} · ${escapeHtml(Billing.formatRateLabel(model.rate))}`
-      : model.usd > 0 ? "OpenCode 记录费用；单价待核验" : "该服务商路由待核价";
+      ? `${escapeHtml(model.name)} · ${escapeHtml(Billing.formatRateLabel(model.rate))}`
+      : "该模型路由待核价";
     row.innerHTML = `
       <div class="model-main">
-        <div class="model-name">${escapeHtml(model.name)}</div>
+        <div class="model-name">${escapeHtml(modelDisplayName(model))}</div>
         <div class="model-rate">${rateText}</div>
         <div class="model-track">
           <div class="model-fill" style="width:${(model.total / max) * 100}%"></div>
@@ -1687,57 +1707,36 @@ function renderModels(days) {
 
 function renderBillingRates(view, days) {
   if (!els.billingRows) return;
-  const rates = Billing.ratesForProvider(view);
-  const routes = Billing.routesForProvider(view);
+  const rates = Billing.ratesForProvider(view, days).slice().sort((left, right) =>
+    Billing.vendorLabel(left.vendor).localeCompare(Billing.vendorLabel(right.vendor), "en")
+    || right.label.localeCompare(left.label, "en", { numeric: true }));
   const used = Billing.usedRateIds(days);
-  els.billingRatePill.textContent = `${Billing.PRICE_AS_OF} · ${rates.length} 个型号 · ${routes.length} 条路由`;
-  els.billingTitle.textContent = view === "overview" ? "API 参考单价" : `${(VIEW_CONFIGS[view] || {}).label || "模型"} API 参考单价`;
-  const hasCny = rates.some((rate) => rate.currency === "CNY");
-  els.billingNote.textContent = used.size
-    ? `单价为每百万 token。币种按各型号标注，人民币与美元汇总时按固定汇率换算。当前账本用到 ${used.size} 个型号，已在表中标出。`
-    : hasCny
-      ? "Kimi 与 DeepSeek 保留官方人民币价；其余为美元。当前页还没有对上账本里的型号。"
-      : "单价为每百万 token 的美元价，用来估算本地 Token 成本。当前页还没有对上账本里的型号。";
-
+  els.billingRatePill.textContent = `${rates.length} 款模型 · ${Billing.PRICE_AS_OF}`;
+  els.billingTitle.textContent = "原厂 API 参考单价";
+  els.billingNote.textContent = "每百万 Token，按原厂币种列价。模型名称链接至价格来源。";
   els.billingRows.replaceChildren();
-  if (view === "opencode") {
-    els.billingNote.textContent = "按完整模型路由匹配；GLM-5.3-Flash 使用智谱官方 API 直连人民币标准价估算，2026-09-23 核验，不含限时折扣。实际调用仍走方舟；未核价版本保留 Token 记录并标注待核价。";
-    els.billingRatePill.textContent = "路由价格核验：2026-09-23";
-  }
-  rates.forEach((rate) => {
+  let previousVendor;
+  for (const rate of rates) {
     const row = document.createElement("tr");
-    if (used.has(rate.id)) row.className = "is-used";
+    if (previousVendor !== rate.vendor) row.classList.add("vendor-start");
+    previousVendor = rate.vendor;
+    if (used.has(rate.id)) row.classList.add("is-used");
+    const label = escapeHtml(rate.label);
+    const display = /^https:\/\//i.test(rate.source || "")
+      ? `<a href="${escapeHtml(rate.source)}" target="_blank" rel="noopener noreferrer">${label}</a>`
+      : label;
     const currency = rate.currency || "USD";
-    row.innerHTML = `
-      <td>${escapeHtml(rate.label)}</td>
-      <td>${escapeHtml(Billing.vendorLabel(rate.vendor))}</td>
-      <td><code>${escapeHtml((rate.routes || [rate.id]).join(" / "))}</code></td>
+    const tier = rate.peak ? "非高峰时段" : rate.longContext ? "标准上下文" : "";
+    const detail = [tier, rate.verifiedAsOf && rate.verifiedAsOf !== Billing.PRICE_AS_OF
+      ? `历史价 · ${rate.verifiedAsOf}` : ""].filter(Boolean).join(" · ");
+    row.innerHTML = `<td>${escapeHtml(Billing.vendorLabel(rate.vendor))}</td>
+      <th scope="row">${display}${detail ? `<small>${escapeHtml(detail)}</small>` : ""}</th>
       <td>${escapeHtml(Billing.formatListedRate(rate.input, currency))}</td>
       <td>${escapeHtml(Billing.formatListedRate(rate.cacheRead, currency))}</td>
       <td>${escapeHtml(Billing.formatListedRate(rate.cacheWrite, currency))}</td>
-      <td>${escapeHtml(Billing.formatListedRate(rate.output, currency))}</td>
-      <td>${escapeHtml(rate.note || "标准价")}</td>
-    `;
+      <td>${escapeHtml(Billing.formatListedRate(rate.output, currency))}</td>`;
     els.billingRows.appendChild(row);
-  });
-  routes.forEach((route) => {
-    const row = document.createElement("tr");
-    row.className = "is-route-rule";
-    const effective = route.effectiveAt
-      ? ` · ${new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Shanghai" }).format(new Date(route.effectiveAt))} 起`
-      : "";
-    row.innerHTML = `
-      <td>动态路由</td>
-      <td>${escapeHtml((VIEW_CONFIGS[route.provider] || {}).label || route.provider)}</td>
-      <td><code>${escapeHtml(route.route)} → ${escapeHtml(route.destinations.join(" / "))}</code></td>
-      <td>—</td>
-      <td>—</td>
-      <td>—</td>
-      <td>—</td>
-      <td>${escapeHtml(`${route.note}${effective}`)}</td>
-    `;
-    els.billingRows.appendChild(row);
-  });
+  }
 }
 
 function renderSnapshots(data) {
@@ -1784,7 +1783,9 @@ function renderTable(days) {
       const row = document.createElement("tr");
       row.innerHTML = `
         <td>${escapeHtml(dayDate(day))}</td>
-        <td>${formatNumber(day.totalTokens)}</td>
+        <td>${formatNumber(day.totalTokens)}
+          ${Number.isInteger(day.meteredRequests) ? `<div class="muted">${formatNumber(day.meteredRequests)} 条调用有用量记录</div>` : ""}
+          ${Number(day.unmeteredRequests) > 0 ? `<div class="muted">${formatNumber(day.unmeteredRequests)} 条调用无用量记录（含失败或中断）</div>` : ""}</td>
         <td>${formatNumber(parts.nonCachedInput)}</td>
         <td>${formatNumber(parts.cachedInput)}</td>
         <td>${formatNumber(parts.cacheCreationInput)}</td>
@@ -1816,7 +1817,7 @@ function dayModels(day) {
 function mergeUsageSnapshots(bundle) {
   const byDay = new Map();
   const files = [];
-  for (const provider of visibleProviders()) {
+  for (const provider of overviewProviders()) {
     const snapshot = bundle[provider.id] || {};
     for (const file of snapshot.files || []) files.push({ ...file, name: `${provider.shortLabel || provider.label} · ${file.name}` });
     for (const sourceDay of snapshot.daily || []) {
@@ -1831,9 +1832,10 @@ function mergeUsageSnapshots(bundle) {
         reasoningOutputTokens: 0,
         totalTokens: 0,
         totalCost: 0,
+        unmeteredRequests: 0,
         modelBreakdowns: [],
       };
-      for (const field of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheCreationTokens", "reasoningOutputTokens", "totalTokens"]) {
+      for (const field of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheCreationTokens", "reasoningOutputTokens", "totalTokens", "unmeteredRequests"]) {
         day[field] += Number(sourceDay[field]) || 0;
       }
       day.totalCost += dayCost(sourceDay);
@@ -1855,7 +1857,7 @@ function mergeUsageSnapshots(bundle) {
     }
     return sum;
   }, { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, reasoningOutputTokens: 0, totalTokens: 0, totalCost: 0 });
-  const latestFiles = visibleProviders().map((provider) => bundle[provider.id]?.latestFile).filter(Boolean);
+  const latestFiles = overviewProviders().map((provider) => bundle[provider.id]?.latestFile).filter(Boolean);
   return {
     source: "overview",
     label: "全部智能体",
@@ -1869,7 +1871,7 @@ function mergeUsageSnapshots(bundle) {
 
 function renderOverviewSources(bundle) {
   els.sourceCompare.replaceChildren();
-  visibleProviders().forEach((provider) => {
+  overviewProviders().forEach((provider) => {
     const snapshot = bundle[provider.id];
     const summary = sourceSummary(snapshot);
     const node = document.createElement("article");
@@ -2008,7 +2010,7 @@ async function loadForecastView() {
 }
 
 function plannerTime(value) {
-  if (!Number.isFinite(Number(value))) return "--";
+  if (!Number.isFinite(value)) return "--";
   return new Date(Number(value)).toLocaleString("zh-CN", {
     month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
   });
@@ -2043,12 +2045,46 @@ function plannerMetric(label, value, sub) {
     <strong>${escapeHtml(value)}</strong><small>${escapeHtml(sub)}</small></div>`;
 }
 
+function renderBalancePlan(result) {
+  if (!result) return "";
+  const account = result.accountWindow;
+  const stockVerified = result.reason !== "credits-unavailable" && !result.countMismatch;
+  const credits = stockVerified ? result.credits : [];
+  const first = credits[0];
+  const cards = [];
+  if (account) {
+    const quotaLabel = account.days === 7 ? "周额度" : `${account.days} 天额度`;
+    cards.push(plannerMetric(account.fresh ? `${quotaLabel}剩余` : `上次记录的${quotaLabel}余额`,
+      `${account.remaining}%`, `账户快照 · ${plannerTime(account.fetchedAt)}`));
+    cards.push(plannerMetric("自然恢复时间", plannerTime(account.resetAt), "账户公布的本地时间"));
+    if (account.fresh && account.resetAt - result.now >= 86400000) {
+      cards.push(plannerMetric("等到自然恢复的日均预算", `${account.budgetPerDay.toFixed(1)} 点 / 日`,
+        "按剩余时间均摊，1 点为本周期总额度的 1%"));
+    }
+  }
+  if (first) cards.push(plannerMetric("最早一张到期", plannerTime(first.expiresAt), first.title));
+  let advice = "";
+  if (account?.fresh && first && result.reason !== "unknown-reset-scope") {
+    const keep = account.remaining > 0;
+    const timing = first.expiresAt > account.resetAt
+      ? "这张券可留到本次自然恢复后。"
+      : "这张券将在本次自然恢复前或同时到期，请在到期前核对余额和待办。";
+    const detail = keep
+      ? `按这次快照，现在补满只会增加 ${Number((100 - account.remaining).toFixed(2))} 个百分点。若恢复前用尽且仍有工作，可用最早到期的一张。`
+      : "若有工作需要在自然恢复前完成，可使用最早到期的一张；能等到恢复时就保留。";
+    advice = `<div class="reset-plan-advice"><h4>${keep ? "先用剩余额度" : "本期额度已用尽"}</h4><p>${escapeHtml(detail + timing)}</p></div>`;
+  }
+  const inventory = credits.length > 1 ? `<details class="reset-plan-details"><summary>查看 ${credits.length} 张重置券的到期时间</summary>
+    <ol>${credits.map((credit) => `<li>${escapeHtml(credit.title)} · ${plannerTime(credit.expiresAt)}</li>`).join("")}</ol></details>` : "";
+  return `${advice}${cards.length ? `<div class="reset-plan-metrics">${cards.join("")}</div>` : ""}${inventory}`;
+}
+
 function renderResetPlan(provider, forecast, result, loadError) {
   const section = document.createElement("section");
   section.className = "reset-plan-provider";
   section.dataset.resetProvider = provider.id;
   const header = `<div class="panel-heading"><h3>${escapeHtml(provider.label)}</h3>
-    <span class="pill">${result?.availableCount ?? "--"} 次可用</span></div>`;
+    <span class="pill">${result?.reason === "credits-unavailable" ? "--" : result?.availableCount ?? "--"} 次可用</span></div>`;
   const reasons = {
     "credits-unavailable": "暂时无法读取重置库存，刷新后再生成建议。",
     "credit-count-mismatch": "可用次数与明细状态不一致，暂不分配重置时间，请刷新账户状态。",
@@ -2060,7 +2096,8 @@ function renderResetPlan(provider, forecast, result, loadError) {
     "censored-demand-unavailable": "额度耗尽期间的需求尚不明确，可观测时段不足，暂缓定量规划。不会把受限零消耗当成低需求。有工作待完成且额度已用尽时，可考虑最早到期的 reset。",
     "insufficient-fit": "仍需至少 2 个有效消耗区间校准额度。当前建议：有工作待完成时，优先在额度接近耗尽后使用最早到期的 reset。",
     "weak-fit": "历史额度与 Token 的对应关系暂不稳定，等待更多有效区间后生成时间表。",
-    "model-calibrating": "近期模型额度校准中：主要模型需至少 3 个有效扣减区间并通过权重检查，不沿用其他模型的旧权重。历史记录保留，官方余额仍正常展示。",
+    "model-calibrating": "部分模型的独立扣减样本不足，后台会继续从本机调用记录补采。官方余额和重置到期时间仍正常展示。",
+    "local-quota-attribution-unstable": "本机调用与账户扣减的比率不一致，暂缓定量安排。共享账户的其他设备或延迟扣减可能影响样本归因。",
     "model-mix-changed": "近期模型组合已变化，原始 Token 比率暂不适用。等待模型权重校准后再生成定量规划，历史记录不会清空。",
     "model-fit-unstable": "近期模型实际扣减与拟合偏差过大，暂缓定量规划。官方余额、重置到期时间和历史记录仍保留，后续有效消耗会继续校准。",
     "unknown-reset-scope": "该来源尚未确认 reset 适用的额度窗口，暂不生成时间表。",
@@ -2068,9 +2105,9 @@ function renderResetPlan(provider, forecast, result, loadError) {
   if (!result || result.status !== "ready") {
     const message = loadError || (result?.status === "empty" ? "目前没有可用的 banked reset。"
       : reasons[result?.reason] || "等待可用的额度与用量数据。");
-    const expiry = result?.credits?.[0]?.expiresAt;
-    section.innerHTML = `${header}<p class="reset-plan-message">${escapeHtml(message)}</p>
-      ${expiry ? `<p class="reset-plan-basis">最早到期 ${plannerTime(expiry)} · 生成具体建议前不会假定每张 reset 对应的 Token 数。</p>` : ""}`;
+    const evidence = forecast?.calibration?.ready === false ? modelCalibrationEvidence(forecast.calibration) : "";
+    section.innerHTML = `${header}${renderBalancePlan(result)}<p class="reset-plan-message">${escapeHtml(message)}</p>
+      ${evidence ? `<details class="reset-plan-details"><summary>查看各模型的校准样本</summary><p>${escapeHtml(evidence)}。</p></details>` : ""}`;
     return section;
   }
   const plan = result.plan;
@@ -2187,36 +2224,44 @@ async function loadResetPlannerView() {
   const failures = [];
   for (const provider of providers) {
     try {
-      const [usage, quota, credits] = await Promise.all([
+      const [usageResponse, quotaResponse, inventoryResponse] = await Promise.allSettled([
         fetchUsage(provider.id), fetchQuota(provider.id),
         fetchResetInventory(provider.id),
       ]);
       if (generation !== resetPlannerGeneration || currentView !== "resets") return;
-      if (!credits.ok) throw new Error(`重置库存读取失败：${credits.message}`);
+      const usage = usageResponse.value;
+      const quota = quotaResponse.value;
+      const credits = inventoryResponse.value;
+      const errors = [];
+      if (!usage) errors.push(`用量读取失败：${usageResponse.reason?.message || "无数据"}`);
+      if (!quota) errors.push(`账户额度读取失败：${quotaResponse.reason?.message || "无数据"}`);
+      if (!credits?.ok) errors.push(`重置库存读取失败：${credits?.message || "无数据"}`);
+      const loadError = errors.join("；");
+      if (loadError) failures.push({ source: `reset:${provider.id}`, ok: false, error: loadError });
       forecastSnapshots[provider.id] = usage;
       forecastQuotas[provider.id] = quota;
-      const policy = credits.planningPolicy;
+      const policy = credits?.planningPolicy;
       const window = (quota?.latest?.windows || []).find((entry) => policy?.windowNames?.includes(entry.name)
         && Number(entry.windowDurationMins) >= 10080 && !entry.modelPatterns?.length);
-      const forecast = buildForecast(provider.id, window?.name);
+      const forecast = usage && quota ? buildForecast(provider.id, window?.name) : null;
       const usedPercent = inputNumberOrNull(window?.usedPercent);
       const result = await calculateResetPlan({
         now: Date.now(), credits, policy,
         remainingPercent: inputNumberOrNull(window?.remainingPercent)
           ?? (usedPercent === null ? null : 100 - usedPercent),
         resetAt: window?.resetsAt, windowDurationMins: window?.windowDurationMins,
-        fetchedAt: quota?.latest?.fetchedAt, dailyTokens: forecast.rawRate.weightedRate,
-        equivalentDailyTokens: forecast.modelFit?.active ? forecast.rate.weightedRate : null,
-        calibration: forecast.calibration,
-        usageFetchedAt: usage.latestFile?.modifiedAt ?? null,
-        percentPerDay: forecast.quotaFit?.percentPerDay,
-        intervalCount: forecast.quotaFit?.intervalCount ?? Math.max(0, (forecast.quotaFit?.sampleCount || 0) - 1),
-        rSquared: forecast.quotaFit?.model?.rSquared,
-        demand: forecast.rate.demand,
-        recentDailyTokens: forecast.rate.stressHistory,
+        fetchedAt: quota?.latest?.fetchedAt, dailyTokens: forecast?.rawRate.weightedRate,
+        equivalentDailyTokens: forecast?.modelFit?.active ? forecast.rate.weightedRate : null,
+        calibration: forecast?.calibration,
+        usageFetchedAt: usage?.latestFile?.modifiedAt ?? null,
+        percentPerDay: forecast?.quotaFit?.percentPerDay,
+        intervalCount: forecast?.quotaFit?.intervalCount ?? Math.max(0, (forecast?.quotaFit?.sampleCount || 0) - 1),
+        rSquared: forecast?.quotaFit?.model?.rSquared,
+        demand: forecast?.rate.demand,
+        recentDailyTokens: forecast?.rate.stressHistory,
       });
       if (generation !== resetPlannerGeneration || currentView !== "resets") return;
-      sections.push(renderResetPlan(provider, forecast, result));
+      sections.push(renderResetPlan(provider, forecast, result, loadError));
     } catch (error) {
       failures.push({ source: `reset:${provider.id}`, ok: false, error: error.message });
       sections.push(renderResetPlan(provider, null, null, `暂时无法分析：${error.message}`));
