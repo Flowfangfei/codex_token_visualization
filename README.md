@@ -673,6 +673,16 @@ npm run export
 
 然后刷新启动脚本输出的本地地址，默认地址为 <http://127.0.0.1:8787>。
 
+### Codex 历史用量偏少时
+
+旧版 Codex 导出器会跳过压缩会话日志（`.jsonl.zst`），因此对话压缩后重导，可能少算历史 Token。当前版本会扫描 Codex home 下的 `sessions` 和 `archived_sessions`，读取普通 `.jsonl` 与压缩 `.jsonl.zst`，并对重复用量事件去重。更新后运行 `npm run export:codex`，再刷新仪表盘，即可补记仍在这两个目录里的日志。
+
+### 迁移 Codex 对话前如何避免漏记
+
+移入 Codex home 下的 `archived_sessions` 后，日志仍会被扫描。移到外置盘或其他扫描范围之外后，迁移前尚未入账的用量将无法从这些日志补记。**建议先运行 `npm run export:codex`，确认用量已入账，再备份 `usage-logs/codex/daily/codex-usage.json` 并迁移已结束的会话。**
+
+已入账的历史日期会保留。如果某天的日志只迁走一部分，重导时会在新汇总低于旧账时保留旧值。新旧两份日汇总不会相加，因此同一天若还有新用量，建议等该日用量导出后再迁移当天的日志。
+
 ### Claude Code 页没有 token 数据时
 
 检查本机日志和 `ccusage`：
