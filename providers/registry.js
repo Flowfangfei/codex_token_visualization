@@ -70,7 +70,7 @@ const PROVIDERS = Object.freeze([
         { name: "secondary", label: "次要额度" },
       ],
     },
-    sourceDescription: "ccusage codex daily + Codex app-server",
+    sourceDescription: "Codex local JSONL/Zstandard sessions + Codex app-server",
   }),
   provider({
     id: "claude",

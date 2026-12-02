@@ -97,7 +97,7 @@ Grok Build 页面读取官方 CLI 会话中的 `turn_completed.usage`，自动�
 | 能力 | 说明 |
 | --- | --- |
 | 多来源用量账本 | 分别展示 Codex、Claude Code、Cursor、Kimi Code、OpenCode、DeepSeek Harness、Grok 本地用量与 Grok Build；总览由后端注册表动态聚合。 |
-| 每日快照 | Codex / Claude Code / all-agent 使用 `ccusage`；Cursor 汇总 usage events；Kimi 汇总 `wire.jsonl`；OpenCode 汇总 SQLite；DeepSeek Harness 汇总 Zstandard 会话计量事件；Grok 汇总本地主会话，Grok Build 汇总完成 turn。 |
+| 每日快照 | Codex 读取普通和 Zstandard 会话日志。Claude Code 和 all-agent 使用 `ccusage`，Cursor 汇总用量事件，Kimi 汇总 `wire.jsonl`，OpenCode 汇总 SQLite，DeepSeek Harness 汇总会话计量事件，Grok 和 Grok Build 汇总已完成的调用。 |
 | 日历热力图 | 总览及各数据源支持上游热力图，可选预设范围或自定义日期。 |
 | 官方额度窗口 | 同步 Codex、Claude Code、Cursor、Kimi 与 Grok Build 的当前已用比例、剩余额度、账期或重置时间。 |
 | 统一刷新 | 顶部刷新和“全部导出”会刷新全部已注册本地 token 与账户额度源。 |
@@ -223,7 +223,7 @@ npm start
 
 ```mermaid
 flowchart LR
-  A[Codex 本地 JSONL] --> B[ccusage codex daily]
+  A[Codex 本地 JSONL 与 JSONL.ZST] --> B[本地会话采集器]
   C[Claude Code 本地 JSONL] --> D[ccusage claude daily]
   E[Cursor 本地数据库] --> F[Cursor usage events]
   P[Kimi Code CLI wire.jsonl] --> Q[Kimi usage 聚合与去重]
@@ -260,7 +260,7 @@ flowchart LR
 
 点击顶部刷新或“全部导出”时，系统执行：
 
-1. 从后端注册表读取标记为自动导出的 `ccusage` 来源，并行导出 Codex 与 Claude Code 用量。
+1. 并行导出 Codex 和 Claude Code 用量。Codex 使用本地会话采集器，Claude Code 使用 `ccusage`。
 2. 同步 Codex、Claude Code、Cursor、Kimi Code 与 Grok Build 的账户额度，并导出 OpenCode、DeepSeek Harness、Grok 本地用量和 Grok Build 完成 turn。
 3. 记录去重后的分段观测点。
 4. 重新读取当前页面，各标签页使用同一轮数据。
@@ -295,7 +295,7 @@ flowchart LR
 
 | 工具 | Token 数据来源与读取方式 | 账户同步 | 统计范围 |
 | --- | --- | --- | --- |
-| Codex | 调用 `ccusage codex daily --json`，解析本地会话用量日志 | 通过本机 `codex app-server` 读取账户限额及 reset credits | Token 来自本地日志；额度属于登录账户 |
+| Codex | 扫描 Codex home 下活动和归档会话的 `.jsonl` 和 `.jsonl.zst` | 通过本机 `codex app-server` 读取账户限额及 reset credits | Token 来自本地日志，额度属于登录账户 |
 | Claude Code | 调用 `ccusage claude daily --json`，解析本地 JSONL 用量日志 | 使用 Claude Code OAuth 登录态读取 usage 窗口 | Token 来自本地日志；额度包含账户总限额及接口返回的模型专属窗口 |
 | OpenCode | 只读打开 `opencode.db`，优先读取 assistant 消息级 token 字段；没有有效消息用量时回退到会话级记录 | 未接入统一账户额度接口 | 本地数据库中的用量，保留服务商和模型路由 |
 | DeepSeek Harness | 解压本地 `session.jsonl.zstd`，读取调用过程中的 usage 事件，按会话、轮次和步骤去重 | 未接入账户额度接口 | 配置目录中符合 Provider 筛选条件的本地会话 |

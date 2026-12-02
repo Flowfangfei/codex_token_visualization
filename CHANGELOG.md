@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-02
+
+- Recover Codex usage from compressed and archived sessions. Keep higher historical day totals when a re-scan has fewer retained records.
+
 ## 2026-11-23
 
 - Count all routes in local DSH session logs and show the number of metered calls in the daily ledger.

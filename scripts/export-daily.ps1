@@ -54,7 +54,10 @@ if ($env:CCUSAGE_FORCE_NPX -ne "1") {
   $directCcusage = @(Get-Command "ccusage" -CommandType Application,ExternalScript -ErrorAction SilentlyContinue)[0]
 }
 
-if ($directCcusage) {
+if ($Source -eq "codex") {
+  Write-Host "Runner: local Codex session logs"
+  $json = (& node --no-warnings (Join-Path $PSScriptRoot "codex-session-usage.mjs") $Timezone) -join [Environment]::NewLine
+} elseif ($directCcusage) {
   $ccusageExecutable = if ($directCcusage.Path) { $directCcusage.Path } else { $directCcusage.Source }
   Write-Host "Runner: installed ccusage"
   Write-Host "Command: `"$ccusageExecutable`" $(@($Config.ccusageArgs) -join ' ') --timezone $Timezone --json"
@@ -71,7 +74,7 @@ if ($directCcusage) {
 }
 
 if ($LASTEXITCODE -ne 0) {
-  throw "ccusage export failed with exit code $LASTEXITCODE"
+  throw "$Source export failed with exit code $LASTEXITCODE"
 }
 
 $parsed = $json | ConvertFrom-Json

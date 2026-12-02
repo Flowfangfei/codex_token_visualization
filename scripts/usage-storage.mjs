@@ -63,11 +63,18 @@ function normalizeUsageDate(value) {
 export function mergeUsageSnapshotHistory(snapshots, current) {
   const priorSnapshots = Array.isArray(snapshots) ? snapshots.filter(Boolean) : [];
   const byDate = new Map();
+  const retainedDates = [];
   for (const snapshot of [...priorSnapshots, current].filter(Boolean)) {
     for (const day of Array.isArray(snapshot?.daily) ? snapshot.daily : []) {
       const dateField = day?.date ? "date" : day?.period ? "period" : null;
       const dateKey = normalizeUsageDate(dateField ? day[dateField] : null);
       if (!dateField || !dateKey) continue;
+      // Old Codex sessions can be pruned, leaving only a partial re-scan of a day.
+      if (snapshot === current && current.provider === "codex-local-sessions"
+        && Number(byDate.get(dateKey)?.totalTokens) > Number(day.totalTokens)) {
+        retainedDates.push(dateKey);
+        continue;
+      }
       byDate.set(dateKey, { ...day, [dateField]: dateKey });
     }
   }
@@ -80,6 +87,7 @@ export function mergeUsageSnapshotHistory(snapshots, current) {
     totals: recomputeTotals(daily, priorSnapshots, current),
   };
   if (Object.hasOwn(merged, "rangeDays")) merged.rangeDays = daily.length;
+  if (current?.provider === "codex-local-sessions") merged.retainedDates = retainedDates;
   return merged;
 }
 
