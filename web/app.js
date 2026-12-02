@@ -1727,7 +1727,7 @@ function renderBillingRates(view, days) {
       : label;
     const currency = rate.currency || "USD";
     const tier = rate.peak ? "非高峰时段" : rate.longContext ? "标准上下文" : "";
-    const detail = [tier, rate.verifiedAsOf && rate.verifiedAsOf !== Billing.PRICE_AS_OF
+    const detail = [tier, rate.pricingStatus === "last_known" && rate.verifiedAsOf
       ? `历史价 · ${rate.verifiedAsOf}` : ""].filter(Boolean).join(" · ");
     row.innerHTML = `<td>${escapeHtml(Billing.vendorLabel(rate.vendor))}</td>
       <th scope="row">${display}${detail ? `<small>${escapeHtml(detail)}</small>` : ""}</th>

@@ -2,6 +2,8 @@
 
 ## 2026-12-02
 
+- Update the GPT-5.6 Sol reference price to the current OpenAI Standard rate and refresh the Codex model price verification date.
+
 - Recover Codex usage from compressed and archived sessions. Keep higher historical day totals when a re-scan has fewer retained records.
 
 ## 2026-11-23

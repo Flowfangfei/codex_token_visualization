@@ -5,7 +5,8 @@
 })(typeof globalThis !== "undefined" ? globalThis : this, function createBilling() {
   "use strict";
 
-  const PRICE_AS_OF = "2026-11-23";
+  const PRICE_AS_OF = "2026-12-02";
+  const PRIOR_PRICE_CHECK = "2026-11-23";
   const CURRENCY = "USD";
   const TOKEN_SCALE = 1_000_000;
   const CNY_PER_USD = 1.5 / 0.22;
@@ -82,6 +83,7 @@
     }),
     rate({
       id: "gpt-6.1-sol",
+      verifiedAsOf: PRICE_AS_OF,
       vendor: "openai",
       label: "GPT-6.1 Sol",
       routes: ["gpt-6.1-sol"],
@@ -96,6 +98,7 @@
     }),
     rate({
       "id": "gpt-6-sol",
+      verifiedAsOf: PRICE_AS_OF,
       "vendor": "openai",
       "label": "GPT-6 Sol",
       "input": 2,
@@ -119,6 +122,7 @@
     }),
     rate({
       "id": "gpt-6-luna",
+      verifiedAsOf: PRICE_AS_OF,
       "vendor": "openai",
       "label": "GPT-6 Luna",
       "input": 0.1,
@@ -186,6 +190,7 @@
     }),
     rate({
       id: "gpt-6-astra",
+      verifiedAsOf: PRICE_AS_OF,
       vendor: "openai",
       label: "GPT-6 Astra",
       input: 10,
@@ -198,20 +203,22 @@
     }),
     rate({
       id: "gpt-5.6-sol",
+      verifiedAsOf: PRICE_AS_OF,
       vendor: "openai",
       label: "GPT-5.6 Sol",
       routes: ["gpt-5.6-sol","gpt-5.6"],
       aliases: ["gpt-5.6"],
-      input: 4,
-      cacheRead: 0.4,
-      cacheWrite: 5,
-      output: 20,
-      longContext: {"threshold":272000,"input":8,"cacheRead":0.8,"cacheWrite":10,"output":30},
-      note: "官方促销价有效至 2026-11-30；当前参考价估算不追溯历史价格。",
-      source: "https://developers.openai.com/api/docs/pricing",
+      input: 5,
+      cacheRead: 0.5,
+      cacheWrite: 6.25,
+      cacheWriteLong: 12.5,
+      output: 30,
+      longContext: { threshold: 272000, input: 10, cacheRead: 1, cacheWrite: 12.5, output: 45 },
+      source: "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
     }),
     rate({
       id: "gpt-5.6-terra",
+      verifiedAsOf: PRICE_AS_OF,
       vendor: "openai",
       label: "GPT-5.6 Terra",
       routes: ["gpt-5.6-terra"],
@@ -225,6 +232,7 @@
     }),
     rate({
       id: "gpt-5.6-luna",
+      verifiedAsOf: PRICE_AS_OF,
       vendor: "openai",
       label: "GPT-5.6 Luna",
       routes: ["gpt-5.6-luna"],
@@ -485,6 +493,7 @@
     }),
     rate({
       id: "gpt-6.2-astra",
+      verifiedAsOf: PRICE_AS_OF,
       vendor: "openai",
       label: "GPT-6.2 Astra",
       input: 8,
@@ -498,6 +507,7 @@
     }),
     rate({
       id: "gpt-6.2-sol",
+      verifiedAsOf: PRICE_AS_OF,
       vendor: "openai",
       label: "GPT-6.2 Sol",
       input: 2,
@@ -511,6 +521,7 @@
     }),
     rate({
       id: "gpt-6.1-terra",
+      verifiedAsOf: PRICE_AS_OF,
       vendor: "openai",
       label: "GPT-6.1 Terra",
       input: 1,
@@ -684,7 +695,7 @@
       cacheWrite: entry.cacheWrite ?? null,
       cacheWriteLong: entry.cacheWriteLong ?? null,
       output: entry.output,
-      verifiedAsOf: entry.verifiedAsOf || PRICE_AS_OF,
+      verifiedAsOf: entry.verifiedAsOf || PRIOR_PRICE_CHECK,
       pricingStatus: entry.pricingStatus || "verified",
       peak: entry.peak ? Object.freeze({ ...entry.peak }) : null,
       longContext: entry.longContext ? Object.freeze({ ...entry.longContext }) : null,

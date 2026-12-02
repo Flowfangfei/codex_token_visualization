@@ -47,7 +47,7 @@ test("estimates GPT-5.5 at the published $5 / $0.50 / $30 card", () => {
   assert.ok(Math.abs(cost.usd - 0.687537) < 1e-9);
 });
 
-test("uses the August 21 GPT-5.6 Sol promotional API price", () => {
+test("uses the current GPT-5.6 Sol Standard API price for the model and its alias", () => {
   const cost = Billing.estimateUsageCost({
     modelName: "gpt-5.6-sol",
     inputTokens: 1_000_000,
@@ -55,7 +55,10 @@ test("uses the August 21 GPT-5.6 Sol promotional API price", () => {
     cacheCreationTokens: 1_000_000,
     outputTokens: 1_000_000,
   });
-  assert.equal(cost.usd, 4 + 0.4 + 5 + 20);
+  assert.equal(cost.usd, 5 + 0.5 + 6.25 + 30);
+  assert.equal(Billing.matchRate("gpt-5.6").id, cost.rate.id);
+  assert.equal(cost.rate.cacheWriteLong, 12.5);
+  assert.equal(cost.rate.longContext.output, 45);
 });
 
 test("prices explicit Kimi API models in CNY", () => {
@@ -104,7 +107,7 @@ test("sums a mixed day from model breakdowns and ignores source costUSD", () => 
     },
   };
   const estimated = Billing.estimateDayCost(day);
-  assert.equal(estimated.usd, 4 + 12);
+  assert.equal(estimated.usd, 5 + 12);
   assert.equal(estimated.matchedTokens, 2_000_000);
   assert.equal(estimated.unmatchedTokens, 0);
 });
@@ -124,10 +127,10 @@ test("unknown models keep tokens without substituting actual source charges", ()
 
 test("exposes a dated catalog for the billing API", () => {
   const catalog = Billing.catalog();
-  assert.equal(catalog.asOf, "2026-11-23");
+  assert.equal(catalog.asOf, "2026-12-02");
   assert.equal(catalog.currency, "USD");
   assert.ok(catalog.rates.some((entry) => entry.id === "gpt-6-astra" && entry.input === 10 && entry.output === 50));
-  assert.ok(catalog.rates.some((entry) => entry.id === "gpt-5.6-sol" && entry.input === 4 && entry.output === 20));
+  assert.ok(catalog.rates.some((entry) => entry.id === "gpt-5.6-sol" && entry.input === 5 && entry.output === 30));
   assert.ok(catalog.rates.some((entry) => entry.id === "deepseek-flash" && entry.currency === "CNY" && entry.peak?.output === 8));
   assert.ok(catalog.routes.some((entry) => entry.route === "auto-smart" && entry.destinations.includes("claude-fable-5-1")));
 });
@@ -206,6 +209,6 @@ test("annotates a usage snapshot with estimatedCostUSD and leaves stored fields 
   assert.equal(snapshot.daily[0].totalCost, 0);
   assert.equal(snapshot.daily[0].estimatedCostUSD, 2);
   assert.equal(snapshot.totals.estimatedCostUSD, 2);
-  assert.equal(snapshot.billing.asOf, "2026-11-23");
+  assert.equal(snapshot.billing.asOf, "2026-12-02");
   assert.equal(snapshot.billing.models[0].rate, "grok-4.6");
 });
